@@ -94,15 +94,44 @@ def find_build_identity(data: bytes, source: Path) -> str:
 
 def validate_linux_payload(path: Path) -> tuple[bytes, str]:
     data = path.read_bytes()
-    if len(data) < 20 or data[:4] != b"\x7fELF":
+    if len(data) < 64 or data[:4] != b"\x7fELF":
         raise PackageError(f"{path} is not an ELF binary")
-    if data[4] != 2:
-        raise PackageError(f"{path} is not a 64-bit ELF binary")
+    if data[4:6] != b"\x02\x01":
+        raise PackageError(f"{path} is not a little-endian 64-bit ELF binary")
     (machine,) = struct.unpack_from("<H", data, 18)
     if machine != ELF_MACHINE_X86_64:
         raise PackageError(
             f"{path} targets ELF machine {machine}; expected x86_64 ({ELF_MACHINE_X86_64})"
         )
+    (phoff,) = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    if (
+        phoff < 64
+        or phentsize < 56
+        or phnum == 0
+        or phoff + phentsize * phnum > len(data)
+    ):
+        raise PackageError(f"{path} has an invalid ELF program header table")
+    for index in range(phnum):
+        kind, _, offset, _, _, size, _, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + index * phentsize
+        )
+        needs_dynamic_linker = kind == 3  # PT_INTERP
+        if kind == 2:  # PT_DYNAMIC; static PIEs may also have this segment.
+            if offset + size > len(data) or size % 16:
+                raise PackageError(f"{path} has an invalid ELF dynamic segment")
+            for entry in range(offset, offset + size, 16):
+                (tag,) = struct.unpack_from("<q", data, entry)
+                if tag == 0:  # DT_NULL
+                    break
+                if tag == 1:  # DT_NEEDED
+                    needs_dynamic_linker = True
+                    break
+        if needs_dynamic_linker:
+            raise PackageError(
+                f"{path} must be statically linked for portable remote installs; "
+                "rebuild with --target x86_64-unknown-linux-musl"
+            )
     return data, find_build_identity(data, path)
 
 
@@ -255,7 +284,9 @@ def package_dist(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--linux", required=True, type=Path, help="x86_64 Linux herdr binary")
+    parser.add_argument(
+        "--linux", required=True, type=Path, help="statically linked x86_64 Linux herdr binary"
+    )
     parser.add_argument(
         "--windows",
         required=True,

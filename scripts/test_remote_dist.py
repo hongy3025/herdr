@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -30,10 +31,33 @@ def identity(version: str = BASE_VERSION, protocol: int = PROTOCOL, channel: str
 MARKER = identity()
 
 
-def fake_linux(marker: bytes = MARKER, machine: int = 62, elf: bool = True) -> bytes:
+def fake_linux(
+    marker: bytes = MARKER,
+    machine: int = 62,
+    elf: bool = True,
+    *,
+    interpreter: bool = False,
+    dynamic_tags: tuple[int, ...] = (),
+    pie: bool = False,
+) -> bytes:
     ident = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8 if elf else b"not an elf binary!!"
-    header = ident + (2).to_bytes(2, "little") + machine.to_bytes(2, "little") + b"\x00" * 40
-    return header + marker
+    segments = []
+    if interpreter:
+        segments.append((3, b"/lib64/ld-linux-x86-64.so.2\x00"))
+    if dynamic_tags:
+        segments.append((2, b"".join(struct.pack("<qQ", tag, 0) for tag in dynamic_tags)))
+    phnum = 1 + len(segments)
+    offset = 64 + 56 * phnum
+    image_size = offset + sum(len(data) for _, data in segments) + len(marker)
+    header = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        ident, 3 if pie else 2, machine, 1, 0, 64, 0, 0, 64, 56, phnum, 0, 0, 0,
+    )
+    program_headers = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, image_size, image_size, 4096)
+    for kind, data in segments:
+        program_headers += struct.pack("<IIQQQQQQ", kind, 4, offset, 0, 0, len(data), len(data), 8)
+        offset += len(data)
+    return header + program_headers + b"".join(data for _, data in segments) + marker
 
 
 def fake_windows(marker: bytes = MARKER, include_conpty: bool = True) -> bytes:
@@ -114,6 +138,31 @@ class PackageDistTests(unittest.TestCase):
     def test_rejects_wrong_elf_machine(self) -> None:
         self.linux.write_bytes(fake_linux(machine=183))
         with self.assertRaisesRegex(PackageError, "x86_64"):
+            self.package()
+
+    def test_rejects_linux_with_dynamic_interpreter(self) -> None:
+        self.linux.write_bytes(fake_linux(interpreter=True))
+        with self.assertRaisesRegex(PackageError, "statically linked"):
+            self.package()
+
+    def test_rejects_linux_with_shared_library_dependency(self) -> None:
+        self.linux.write_bytes(fake_linux(dynamic_tags=(1, 0)))
+        with self.assertRaisesRegex(PackageError, "statically linked"):
+            self.package()
+
+    def test_packages_static_pie_with_relocations(self) -> None:
+        self.linux.write_bytes(fake_linux(pie=True, dynamic_tags=(7, 8, 0)))
+        with zipfile.ZipFile(self.package()) as archive:
+            self.assertEqual(archive.read(LINUX_ENTRY), self.linux.read_bytes())
+
+    def test_rejects_truncated_program_header_table(self) -> None:
+        self.linux.write_bytes(fake_linux()[:64] + MARKER)
+        with self.assertRaisesRegex(PackageError, "program header table"):
+            self.package()
+
+    def test_rejects_truncated_dynamic_segment(self) -> None:
+        self.linux.write_bytes(fake_linux(marker=b"", dynamic_tags=(7, 0))[:-1])
+        with self.assertRaisesRegex(PackageError, "dynamic segment"):
             self.package()
 
     def test_rejects_windows_zip_without_conpty(self) -> None:

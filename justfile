@@ -17,7 +17,7 @@ maintenance-test:
     bun test scripts/release-workflows.test.ts
 
 # Package locally built payloads into dist/herdr-dist.zip for remote installs
-dist-archive linux_bin='target/x86_64-unknown-linux-gnu/release/herdr' windows_zip='herdr-windows-x86_64.zip':
+dist-archive linux_bin='target/x86_64-unknown-linux-musl/release/herdr' windows_zip='herdr-windows-x86_64.zip':
     {{python}} scripts/package_remote_dist.py --linux {{linux_bin}} --windows {{windows_zip}} --out dist/herdr-dist.zip
 
 # Local interactive Windows Terminal input qualification (never runs in normal CI).

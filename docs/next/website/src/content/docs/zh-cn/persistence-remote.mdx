@@ -110,6 +110,8 @@ HERDR_REMOTE_BINARY=target/release/herdr herdr --remote workbox
 just dist-archive path/to/herdr-linux-x86_64 herdr-windows-x86_64.zip
 ```
 
+Linux 产物使用 `cargo build --release --locked --target x86_64-unknown-linux-musl` 构建（先安装该 Rust 目标和 Linux 发行版提供的 musl 构建工具）。这样会静态链接 musl，不再依赖远端主机的 glibc 或动态加载器。打包工具会拒绝需要动态解释器或共享库的 Linux 程序。`just dist-archive` 默认使用 `target/x86_64-unknown-linux-musl/release/herdr`。
+
 Herdr 依次在 `HERDR_DIST_ARCHIVE`、Herdr 配置目录（`~/.config/herdr` 或 `%APPDATA%\herdr`）和运行中可执行文件所在目录查找 `herdr-dist.zip`。归档存在时，远程安装会用它替代公开发布清单。两份产物必须与客户端来自同一构建：缺少目标平台、构建标识/版本/协议不一致、校验和失败都会在写入远端之前中止安装。要替换已运行兼容构建的机器，使用 `herdr machine add --force`。
 
 ## 远程命名会话
