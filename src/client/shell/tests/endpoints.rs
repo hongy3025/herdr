@@ -1119,6 +1119,7 @@ fn saved_machine_preserves_endpoint_scoped_worktree_collapses() {
     state.open_workspace_context_menu("ws_1".into(), 0, 0);
     let toggle_index = match state.overlay.as_ref() {
         Some(ClientShellOverlay::ContextMenu(menu)) => menu
+            .target
             .items()
             .iter()
             .position(|item| item.action == ClientContextMenuAction::ToggleGroup)
@@ -2797,9 +2798,34 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         }] if activated == &endpoint_id && pane_id == "pane_1"
     ));
 
+    let mut local = snapshot();
+    local.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_extra".into(),
+        label: "extra local".into(),
+        number: 2,
+        focused: false,
+        ..local.workspaces[0].clone()
+    });
+    state.set_snapshot(Box::new(local));
     state.mode = ClientShellMode::Navigate;
     state.mobile_menu = ClientMobileMenu::Spaces;
-    state.compose(44, 30).expect("mobile switcher");
+    let frame = state.compose(44, 30).expect("mobile switcher");
+    let rows = frame_rows(&frame);
+    let local_heading = rows
+        .iter()
+        .position(|row| row.trim_start().starts_with("@local ─"))
+        .unwrap();
+    let foreign_heading = rows
+        .iter()
+        .position(|row| row.trim_start().starts_with("@Build ─"))
+        .unwrap();
+    assert!(rows[local_heading].ends_with('─'));
+    assert!(rows[foreign_heading].ends_with('─'));
+    assert!(rows[local_heading + 1..foreign_heading]
+        .iter()
+        .any(|row| row.contains("client-shell")));
+    assert!(rows[foreign_heading - 3].contains("extra local"));
+    assert!(!rows[foreign_heading - 3].contains("remote-workspace"));
     let remote_workspace = state
         .hits
         .mobile_targets
@@ -2815,7 +2841,14 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
             .then_some(*rect)
         })
         .expect("remote workspace target");
-    let outcome = state.handle_raw_events(vec![click(remote_workspace)]);
+    assert_eq!(usize::from(remote_workspace.y), foreign_heading + 1);
+    assert_eq!(remote_workspace.height, 3);
+    let outcome = state.handle_raw_events(vec![click(Rect::new(
+        remote_workspace.x,
+        remote_workspace.y + 2,
+        1,
+        1,
+    ))]);
     assert!(matches!(
         outcome.actions.as_slice(),
         [ClientShellAction::ActivateEndpoint {
@@ -2906,7 +2939,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
         .expect("cached remote workspace target");
     let buffer = frame.to_ratatui_buffer().expect("mobile frame buffer");
     assert_eq!(
-        buffer[(mobile_target.x, mobile_target.y)].fg,
+        buffer[(mobile_target.x + 1, mobile_target.y)].fg,
         state.config.palette.overlay0
     );
     let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {

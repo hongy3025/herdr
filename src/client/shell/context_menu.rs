@@ -1,11 +1,31 @@
 use super::*;
+use crate::protocol::ClientShellPane;
 
-impl ClientContextMenuOverlay {
+impl ClientContextMenuTarget {
+    pub(super) fn tab(tab: &ClientShellTab) -> Self {
+        Self::Tab {
+            tab_id: tab.tab_id.clone(),
+            workspace_id: tab.workspace_id.clone(),
+        }
+    }
+
+    pub(super) fn pane(pane: &ClientShellPane, focused_pane_id: Option<&str>) -> Self {
+        Self::Pane {
+            pane_id: pane.pane_id.clone(),
+            workspace_id: pane.workspace_id.clone(),
+            source_pane_id: focused_pane_id
+                .filter(|focused| *focused != pane.pane_id)
+                .map(str::to_owned),
+            has_manual_label: pane.label.is_some(),
+            right_click_passthrough: pane.right_click_passthrough,
+        }
+    }
+
     pub(super) fn items(&self) -> Vec<ClientContextMenuItem> {
         use ClientContextMenuAction as Action;
 
         let item = |label, action| ClientContextMenuItem { label, action };
-        match &self.target {
+        match self {
             ClientContextMenuTarget::Workspace { is_git: false, .. } => {
                 vec![item("Rename", Action::Rename), item("Close", Action::Close)]
             }
@@ -132,10 +152,7 @@ impl ClientShellState {
             return;
         };
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
-            target: ClientContextMenuTarget::Tab {
-                tab_id,
-                workspace_id: tab.workspace_id.clone(),
-            },
+            target: ClientContextMenuTarget::tab(tab),
             x,
             y,
             highlighted: 0,
@@ -149,18 +166,8 @@ impl ClientShellState {
         let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
             return;
         };
-        let source_pane_id = snapshot
-            .focused_pane_id
-            .clone()
-            .filter(|focused| focused != &pane_id);
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
-            target: ClientContextMenuTarget::Pane {
-                pane_id,
-                workspace_id: pane.workspace_id.clone(),
-                source_pane_id,
-                has_manual_label: pane.label.is_some(),
-                right_click_passthrough: pane.right_click_passthrough,
-            },
+            target: ClientContextMenuTarget::pane(pane, snapshot.focused_pane_id.as_deref()),
             x,
             y,
             highlighted: 0,
@@ -171,7 +178,7 @@ impl ClientShellState {
         let Some(ClientShellOverlay::ContextMenu(menu)) = self.overlay.as_mut() else {
             return;
         };
-        let item_count = menu.items().len();
+        let item_count = menu.target.items().len();
         if item_count == 0 {
             return;
         }
@@ -187,11 +194,20 @@ impl ClientShellState {
         let Some(ClientShellOverlay::ContextMenu(menu)) = self.overlay.take() else {
             return;
         };
-        let Some(action) = menu.items().get(index).map(|item| item.action) else {
+        let Some(action) = menu.target.items().get(index).map(|item| item.action) else {
             outcome.repaint = true;
             return;
         };
-        match menu.target {
+        self.dispatch_context_action(menu.target, action, outcome);
+    }
+
+    pub(super) fn dispatch_context_action(
+        &mut self,
+        target: ClientContextMenuTarget,
+        action: ClientContextMenuAction,
+        outcome: &mut ClientShellInput,
+    ) {
+        match target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,
                 close_group,
@@ -288,12 +304,19 @@ impl ClientShellState {
     ) {
         use crate::api::schema::{Method, TabTarget};
 
-        self.push_endpoint_method(
-            Method::TabFocus(TabTarget {
-                tab_id: tab_id.clone(),
-            }),
-            outcome,
-        );
+        if self
+            .snapshot
+            .as_deref()
+            .and_then(|snapshot| snapshot.focused_tab_id.as_deref())
+            != Some(tab_id.as_str())
+        {
+            self.push_endpoint_method(
+                Method::TabFocus(TabTarget {
+                    tab_id: tab_id.clone(),
+                }),
+                outcome,
+            );
+        }
         match action {
             ClientContextMenuAction::NewTab => {
                 if self.config.prompt_new_tab_name {

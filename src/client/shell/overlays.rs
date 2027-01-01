@@ -169,7 +169,7 @@ pub(crate) fn render_context_menu(
     menu: &ClientContextMenuOverlay,
     palette: &Palette,
 ) -> Option<OverlayRender> {
-    let items = menu.items();
+    let items = menu.target.items();
     let screen = buffer.area;
     let max_item_width = items
         .iter()

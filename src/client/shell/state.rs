@@ -73,10 +73,10 @@ pub(super) enum ClientMobileMenu {
 
 impl ClientMobileMenu {
     pub(super) const ALL: [Self; 5] = [
-        Self::Agents,
-        Self::Machines,
         Self::Tabs,
         Self::Spaces,
+        Self::Agents,
+        Self::Machines,
         Self::Menu,
     ];
 }
@@ -98,7 +98,17 @@ pub(super) enum ClientMobileTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    ContextAction {
+        section: MobileContextSection,
+        action: ClientContextMenuAction,
+    },
     Menu(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MobileContextSection {
+    Pane,
+    Tab,
 }
 
 #[derive(Default)]
@@ -132,6 +142,7 @@ pub(super) struct ShellHitMap {
     pub(super) tab_scroll_right: Rect,
     pub(super) mobile_buttons: [Rect; ClientMobileMenu::ALL.len()],
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
+    pub(super) mobile_contexts: [Option<ClientContextMenuTarget>; 2],
     pub(super) mobile_max_scroll: usize,
     pub(super) global_launcher: Rect,
     pub(super) notification_toast: Rect,

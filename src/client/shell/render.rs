@@ -261,12 +261,18 @@ pub(super) fn render_shell(
 ) -> ShellHitMap {
     let mut hits = ShellHitMap::default();
     if layout.mobile_header.height > 0 {
+        let endpoint_label = state
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
+            .map_or("remote", |endpoint| endpoint.label.as_str());
         super::mobile::render_mobile_header(
             buffer,
             layout.mobile_header,
             snapshot,
             config,
             mobile_menu,
+            super::mobile::mobile_machine_name(state.active_endpoint_id, endpoint_label),
             &mut hits,
         );
     }
