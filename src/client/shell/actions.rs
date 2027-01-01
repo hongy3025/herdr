@@ -150,8 +150,9 @@ impl ClientShellState {
                 }
                 if action == crate::input::KeybindAction::WorkspacePicker {
                     self.pending_workspace_highlight = None;
+                    self.mobile_menu = ClientMobileMenu::Spaces;
                     self.mobile_switcher_scroll = 0;
-                    self.reveal_mobile_workspace = false;
+                    self.reveal_mobile_workspace = true;
                     self.mode = ClientShellMode::Navigate;
                     self.navigate_workspace_id = self.focused_navigation_target();
                     self.reveal_navigation_workspace = true;

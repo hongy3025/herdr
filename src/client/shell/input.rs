@@ -762,6 +762,12 @@ impl ClientShellState {
             self.cancel_navigate(outcome);
             return;
         }
+        if self.mobile_menu != ClientMobileMenu::Spaces {
+            if is_ctrl_bracket_key(key) {
+                self.cancel_navigate(outcome);
+            }
+            return;
+        }
 
         if self
             .config
@@ -934,8 +940,9 @@ impl ClientShellState {
         }
     }
 
-    fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
+    pub(super) fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
         self.mode = self.copy_or_terminal_mode();
+        self.mobile_menu = ClientMobileMenu::Spaces;
         self.navigate_workspace_id = None;
         outcome.repaint = true;
     }

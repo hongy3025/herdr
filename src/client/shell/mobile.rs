@@ -3,13 +3,11 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 
 use super::render::{display_width, put_segment, put_text};
 use super::*;
-
-const MOBILE_BUTTON_WIDTH: u16 = 10;
 
 struct MobileItem {
     lines: Vec<Line<'static>>,
@@ -45,6 +43,20 @@ impl MobileItem {
             target: Some(target),
         }
     }
+
+    fn empty(label: &'static str, palette: &Palette) -> Self {
+        Self {
+            lines: vec![Line::from(Span::styled(
+                label,
+                Style::default()
+                    .fg(palette.overlay0)
+                    .bg(palette.panel_bg)
+                    .add_modifier(Modifier::DIM),
+            ))],
+            background: palette.panel_bg,
+            target: None,
+        }
+    }
 }
 
 pub(super) fn render_mobile_header(
@@ -52,6 +64,7 @@ pub(super) fn render_mobile_header(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    active_menu: Option<ClientMobileMenu>,
     hits: &mut ShellHitMap,
 ) {
     if area.is_empty() {
@@ -59,18 +72,85 @@ pub(super) fn render_mobile_header(
     }
     let palette = &config.palette;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
-    let button_width = MOBILE_BUTTON_WIDTH.min(area.width);
-    let button = Rect::new(
-        area.right().saturating_sub(button_width),
-        area.y,
-        button_width,
-        area.height,
-    );
-    hits.mobile_switch = button;
-    let status_width = button.x.saturating_sub(area.x).saturating_sub(1);
-    let status = Rect::new(area.x, area.y, status_width, area.height);
-    render_header_status(buffer, status, snapshot, config);
-    render_header_button(buffer, button, snapshot, config);
+    let labels = match area.width {
+        29.. => ["Agents", "Machines", "Tabs", "Spaces", "⋯"],
+        17..=28 => ["Ag", "Mach", "Tabs", "Sp", "⋯"],
+        _ => ["A", "M", "T", "S", "⋯"],
+    };
+    let count = area.width.min(ClientMobileMenu::ALL.len() as u16);
+    let separators = area.width >= 9;
+    let label_widths = labels.map(display_width);
+    let min_width = label_widths[..usize::from(count)].iter().sum::<u16>()
+        + u16::from(separators) * count.saturating_sub(1);
+    let mut extra = area.width.saturating_sub(min_width);
+    let mut x = area.x;
+    for (index, menu) in ClientMobileMenu::ALL
+        .into_iter()
+        .take(count.into())
+        .enumerate()
+    {
+        let divider = u16::from(separators && index != 0);
+        let label_width = label_widths[index];
+        let padding = extra / (count - index as u16);
+        extra -= padding;
+        let width = label_width + divider + padding;
+        let button = Rect::new(x, area.y, width, 1);
+        hits.mobile_buttons[index] = button;
+        let active = active_menu == Some(menu);
+        let attention =
+            menu == ClientMobileMenu::Menu && super::global_menu::global_menu_attention(snapshot);
+        let style = if active {
+            Style::default()
+                .fg(palette.accent)
+                .bg(palette.active_row_bg)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default()
+                .fg(if attention {
+                    palette.accent
+                } else {
+                    palette.text
+                })
+                .bg(palette.surface0)
+                .add_modifier(Modifier::BOLD)
+        };
+        buffer.set_style(button, style);
+        if divider != 0 {
+            put_text(
+                buffer,
+                x,
+                area.y,
+                1,
+                "│",
+                Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+            );
+        }
+        put_text(
+            buffer,
+            x + divider + padding / 2,
+            area.y,
+            label_width,
+            labels[index],
+            style,
+        );
+        x += width;
+    }
+    if area.height > 1 {
+        let status_width = area.width.saturating_sub(14).max(area.width / 2);
+        let y = area.y + 1;
+        render_header_status(
+            buffer,
+            Rect::new(area.x, y, status_width, 1),
+            snapshot,
+            config,
+        );
+        render_agent_summary(
+            buffer,
+            Rect::new(area.x + status_width, y, area.width - status_width, 1),
+            snapshot,
+            config,
+        );
+    }
 }
 
 fn render_header_status(
@@ -134,72 +214,6 @@ fn render_header_status(
         &tab_status,
         Style::default().fg(palette.overlay1).bg(palette.panel_bg),
     );
-    if area.height > 1 {
-        render_agent_summary(
-            buffer,
-            Rect::new(area.x, area.y + 1, area.width, 1),
-            snapshot,
-            config,
-        );
-    }
-}
-
-fn render_header_button(
-    buffer: &mut Buffer,
-    area: Rect,
-    snapshot: &ClientShellSnapshot,
-    config: &ClientShellConfig,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let palette = &config.palette;
-    buffer.set_style(area, Style::default().bg(palette.surface0));
-    for y in area.y..area.bottom() {
-        put_text(
-            buffer,
-            area.x,
-            y,
-            1,
-            "│",
-            Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.surface0),
-        );
-    }
-    let label_y = if area.height > 1 { area.y + 1 } else { area.y };
-    let label = "switch";
-    let label_width = display_width(label);
-    put_text(
-        buffer,
-        area.x
-            .saturating_add(1)
-            .saturating_add(area.width.saturating_sub(1 + label_width) / 2),
-        label_y,
-        area.width.saturating_sub(1),
-        label,
-        Style::default()
-            .fg(palette.text)
-            .bg(palette.surface0)
-            .add_modifier(Modifier::BOLD),
-    );
-    if snapshot
-        .agents
-        .iter()
-        .any(|agent| agent.agent_status == crate::api::schema::AgentStatus::Blocked)
-    {
-        put_text(
-            buffer,
-            area.right().saturating_sub(1),
-            area.y,
-            1,
-            status_icon(
-                crate::api::schema::AgentStatus::Blocked,
-                config.status_indicators,
-            ),
-            Style::default().fg(palette.red).bg(palette.surface0),
-        );
-    }
 }
 
 fn mobile_endpoint_state(status: ClientEndpointStatus) -> &'static str {
@@ -362,7 +376,8 @@ fn render_agent_summary(
 
 pub(super) fn render_mobile_switcher(
     buffer: &mut Buffer,
-    area: Rect,
+    viewport: Rect,
+    menu: ClientMobileMenu,
     snapshot: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
@@ -372,82 +387,38 @@ pub(super) fn render_mobile_switcher(
     reveal_workspace: &mut bool,
     hits: &mut ShellHitMap,
 ) {
-    if area.is_empty() {
-        return;
-    }
-    let palette = &config.palette;
-    Clear.render(area, buffer);
-    buffer.set_style(area, Style::default().bg(palette.panel_bg));
-    hits.mobile_switch = Rect::default();
-    if area.height <= 2 {
-        *scroll = 0;
-        put_text(
-            buffer,
-            area.x,
-            area.y,
-            area.width,
-            &"─".repeat(usize::from(area.width)),
-            Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.panel_bg),
-        );
-        return;
-    }
-    let header_height = area.height.min(2);
-    let close_width = MOBILE_BUTTON_WIDTH.min(area.width);
-    let close = Rect::new(
-        area.right().saturating_sub(close_width),
-        area.y,
-        close_width,
-        header_height,
-    );
-    hits.mobile_close = close;
-    put_text(
-        buffer,
-        area.x,
-        area.y,
-        close.x.saturating_sub(area.x),
-        " switch",
-        Style::default()
-            .fg(palette.text)
-            .bg(palette.panel_bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    render_close_button(buffer, close, palette);
-    let rule_y = area.y + header_height;
-    put_text(
-        buffer,
-        area.x,
-        rule_y,
-        area.width,
-        &"─".repeat(usize::from(area.width)),
-        Style::default()
-            .fg(palette.surface_dim)
-            .bg(palette.panel_bg),
-    );
-    let viewport = Rect::new(
-        area.x,
-        rule_y.saturating_add(1),
-        area.width,
-        area.height.saturating_sub(header_height + 1),
-    );
     if viewport.is_empty() {
         *scroll = 0;
         return;
     }
 
-    let items = mobile_items(
-        snapshot,
-        endpoints,
-        active_endpoint_id,
-        config,
-        selected_workspace_id,
-        viewport.width.saturating_sub(1),
-    );
+    let palette = &config.palette;
+    let content_width = viewport.width.saturating_sub(1);
+    let items = match menu {
+        ClientMobileMenu::Agents => mobile_agent_items(
+            snapshot,
+            endpoints,
+            active_endpoint_id,
+            config,
+            content_width,
+        ),
+        ClientMobileMenu::Machines => mobile_machine_items(endpoints, palette),
+        ClientMobileMenu::Tabs => {
+            mobile_tab_items(snapshot, active_endpoint_id, palette, content_width)
+        }
+        ClientMobileMenu::Spaces => mobile_workspace_items(
+            endpoints,
+            active_endpoint_id,
+            config,
+            selected_workspace_id,
+            content_width,
+        ),
+        ClientMobileMenu::Menu => mobile_global_items(snapshot, palette),
+    };
     let total_rows = items.iter().map(|item| item.lines.len()).sum::<usize>();
     let max_scroll = total_rows.saturating_sub(usize::from(viewport.height));
     *scroll = (*scroll).min(max_scroll);
-    if *reveal_workspace {
+    if *reveal_workspace && menu == ClientMobileMenu::Spaces {
         if let Some(selected_workspace_id) = selected_workspace_id {
             let mut start = 0usize;
             for item in &items {
@@ -524,56 +495,181 @@ pub(super) fn render_mobile_switcher(
     }
 }
 
-fn render_close_button(buffer: &mut Buffer, area: Rect, palette: &Palette) {
-    if area.is_empty() {
-        return;
+fn mobile_machine_items(endpoints: &[ClientShellEndpoint], palette: &Palette) -> Vec<MobileItem> {
+    let mut items = Vec::with_capacity(endpoints.len() + 1);
+    items.push(MobileItem::section("machines", palette));
+    for endpoint in endpoints {
+        let background = palette.panel_bg;
+        let (symbol, state, color) = endpoint_status_presentation(endpoint.status, palette);
+        items.push(MobileItem {
+            lines: vec![
+                Line::from(vec![
+                    Span::styled("  ", Style::default().bg(background)),
+                    Span::styled(symbol, Style::default().fg(color).bg(background)),
+                    Span::styled(
+                        format!(" {}", endpoint.label),
+                        Style::default()
+                            .fg(palette.text)
+                            .bg(background)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    format!("    {state}"),
+                    Style::default().fg(palette.overlay0).bg(background),
+                )),
+            ],
+            background,
+            target: Some(ClientMobileTarget::Machine(endpoint.endpoint_id.clone())),
+        });
     }
-    buffer.set_style(area, Style::default().bg(palette.surface0));
-    for y in area.y..area.bottom() {
-        put_text(
-            buffer,
-            area.x,
-            y,
-            1,
-            "│",
-            Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.surface0),
-        );
-    }
-    let label_width = 5;
-    let label_x = area
-        .x
-        .saturating_add(1)
-        .saturating_add(area.width.saturating_sub(1 + label_width) / 2);
-    put_text(
-        buffer,
-        label_x,
-        area.y,
-        area.width.saturating_sub(1),
-        "close",
-        Style::default()
-            .fg(palette.overlay1)
-            .bg(palette.surface0)
-            .add_modifier(Modifier::BOLD),
-    );
-    if area.height > 1 {
-        put_text(
-            buffer,
-            area.x.saturating_add(area.width / 2),
-            area.y + 1,
-            1,
-            "×",
-            Style::default()
-                .fg(palette.text)
-                .bg(palette.surface0)
-                .add_modifier(Modifier::BOLD),
-        );
-    }
+    items
 }
 
-fn mobile_items(
+fn mobile_agent_items(
     snapshot: &ClientShellSnapshot,
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    config: &ClientShellConfig,
+    content_width: u16,
+) -> Vec<MobileItem> {
+    let palette = &config.palette;
+    let agents = super::aggregate_navigation::aggregate_agent_rows(
+        endpoints,
+        active_endpoint_id,
+        config.agent_panel_sort,
+    );
+    let agent_view_label = snapshot.agent_view_label.as_deref();
+    let title = agent_view_label
+        .map(|label| format!("agents · {label}"))
+        .unwrap_or_else(|| "agents".to_owned());
+    let mut items = Vec::with_capacity(agents.len().max(1) + 1);
+    items.push(MobileItem::section(title, palette));
+    if agents.is_empty() {
+        items.push(MobileItem::empty(
+            if agent_view_label.is_some() {
+                "  no matching agents"
+            } else {
+                "  no agents"
+            },
+            palette,
+        ));
+    }
+    for row in agents {
+        let endpoint = row.endpoint;
+        let agent = row.agent;
+        let workspace = endpoint
+            .snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.workspace_id == agent.workspace_id);
+        let tab = endpoint
+            .snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == agent.tab_id);
+        let agent_label = agent
+            .display_agent
+            .as_deref()
+            .or(agent.name.as_deref())
+            .or(agent.agent.as_deref())
+            .unwrap_or("agent");
+        let primary = workspace
+            .map(|workspace| workspace.label.as_str())
+            .unwrap_or(agent_label);
+        let mut detail = Vec::new();
+        let workspace_tab_count = endpoint
+            .snapshot
+            .tabs
+            .iter()
+            .filter(|candidate| candidate.workspace_id == agent.workspace_id)
+            .count();
+        if let Some(tab) = tab.filter(|tab| tab.custom_label || workspace_tab_count > 1) {
+            detail.push(tab.label.clone());
+        }
+        let status_key = status_text(agent.agent_status);
+        detail.push(
+            agent
+                .state_labels
+                .iter()
+                .find(|(key, _)| key == status_key)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| {
+                    if agent.agent_status == crate::api::schema::AgentStatus::Unknown {
+                        "idle".to_owned()
+                    } else {
+                        status_key.to_owned()
+                    }
+                }),
+        );
+        detail.push(agent_label.to_owned());
+        if endpoint.stale() {
+            detail.push(mobile_endpoint_state(endpoint.status).to_owned());
+        }
+        let background = if endpoint.endpoint_id == active_endpoint_id && agent.focused {
+            palette.surface_dim
+        } else {
+            palette.panel_bg
+        };
+        let foreground = if endpoint.stale() {
+            palette.overlay0
+        } else {
+            palette.text
+        };
+        let dim = if endpoint.stale() {
+            Modifier::DIM
+        } else {
+            Modifier::empty()
+        };
+        items.push(MobileItem {
+            lines: vec![
+                Line::from(vec![
+                    Span::styled("  ", Style::default().bg(background)),
+                    Span::styled(
+                        status_icon(agent.agent_status, config.status_indicators),
+                        Style::default()
+                            .fg(if endpoint.stale() {
+                                palette.overlay0
+                            } else {
+                                status_color(agent.agent_status, palette)
+                            })
+                            .bg(background)
+                            .add_modifier(dim),
+                    ),
+                    Span::styled(" ", Style::default().bg(background)),
+                    Span::styled(
+                        crate::ui::truncate_end(
+                            &format!("{} · {primary}", endpoint.label),
+                            usize::from(content_width.saturating_sub(5)),
+                        ),
+                        Style::default()
+                            .fg(foreground)
+                            .bg(background)
+                            .add_modifier(Modifier::BOLD | dim),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    crate::ui::truncate_end(
+                        &format!("  {}", detail.join(" · ")),
+                        usize::from(content_width),
+                    ),
+                    Style::default()
+                        .fg(palette.overlay0)
+                        .bg(background)
+                        .add_modifier(dim),
+                )),
+            ],
+            background,
+            target: Some(ClientMobileTarget::Agent {
+                endpoint_id: endpoint.endpoint_id.clone(),
+                pane_id: agent.pane_id.clone(),
+            }),
+        });
+    }
+    items
+}
+
+fn mobile_workspace_items(
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     config: &ClientShellConfig,
@@ -581,178 +677,14 @@ fn mobile_items(
     content_width: u16,
 ) -> Vec<MobileItem> {
     let palette = &config.palette;
-    let mut items = Vec::new();
-    if endpoints.len() > 1 {
-        items.push(MobileItem::section("machines", palette));
-        for endpoint in endpoints {
-            let background = palette.panel_bg;
-            let (symbol, state, color) = endpoint_status_presentation(endpoint.status, palette);
-            items.push(MobileItem {
-                lines: vec![
-                    Line::from(vec![
-                        Span::styled("  ", Style::default().bg(background)),
-                        Span::styled(symbol, Style::default().fg(color).bg(background)),
-                        Span::styled(
-                            format!(" {}", endpoint.label),
-                            Style::default()
-                                .fg(palette.text)
-                                .bg(background)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        format!("    {state}"),
-                        Style::default().fg(palette.overlay0).bg(background),
-                    )),
-                ],
-                background,
-                target: Some(ClientMobileTarget::Machine(endpoint.endpoint_id.clone())),
-            });
-        }
-    }
-    let agents = super::aggregate_navigation::aggregate_agent_rows(
-        endpoints,
-        active_endpoint_id,
-        config.agent_panel_sort,
-    );
-    let agent_view_label = snapshot.agent_view_label.as_deref();
-    if !agents.is_empty() || agent_view_label.is_some() {
-        let title = agent_view_label
-            .map(|label| format!("agents · {label}"))
-            .unwrap_or_else(|| "agents".to_owned());
-        items.push(MobileItem::section(title, palette));
-        if agents.is_empty() {
-            items.push(MobileItem {
-                lines: vec![Line::from(Span::styled(
-                    "  no matching agents",
-                    Style::default()
-                        .fg(palette.overlay0)
-                        .bg(palette.panel_bg)
-                        .add_modifier(Modifier::DIM),
-                ))],
-                background: palette.panel_bg,
-                target: None,
-            });
-        }
-        for row in agents {
-            let endpoint = row.endpoint;
-            let agent = row.agent;
-            let workspace = endpoint
-                .snapshot
-                .workspaces
-                .iter()
-                .find(|workspace| workspace.workspace_id == agent.workspace_id);
-            let tab = endpoint
-                .snapshot
-                .tabs
-                .iter()
-                .find(|tab| tab.tab_id == agent.tab_id);
-            let agent_label = agent
-                .display_agent
-                .as_deref()
-                .or(agent.name.as_deref())
-                .or(agent.agent.as_deref())
-                .unwrap_or("agent");
-            let primary = workspace
-                .map(|workspace| workspace.label.as_str())
-                .unwrap_or(agent_label);
-            let mut detail = Vec::new();
-            let workspace_tab_count = endpoint
-                .snapshot
-                .tabs
-                .iter()
-                .filter(|candidate| candidate.workspace_id == agent.workspace_id)
-                .count();
-            if let Some(tab) = tab.filter(|tab| tab.custom_label || workspace_tab_count > 1) {
-                detail.push(tab.label.clone());
-            }
-            let status_key = status_text(agent.agent_status);
-            detail.push(
-                agent
-                    .state_labels
-                    .iter()
-                    .find(|(key, _)| key == status_key)
-                    .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| {
-                        if agent.agent_status == crate::api::schema::AgentStatus::Unknown {
-                            "idle".to_owned()
-                        } else {
-                            status_key.to_owned()
-                        }
-                    }),
-            );
-            detail.push(agent_label.to_owned());
-            if endpoint.stale() {
-                detail.push(mobile_endpoint_state(endpoint.status).to_owned());
-            }
-            let background = if endpoint.endpoint_id == active_endpoint_id && agent.focused {
-                palette.surface_dim
-            } else {
-                palette.panel_bg
-            };
-            let foreground = if endpoint.stale() {
-                palette.overlay0
-            } else {
-                palette.text
-            };
-            let dim = if endpoint.stale() {
-                Modifier::DIM
-            } else {
-                Modifier::empty()
-            };
-            items.push(MobileItem {
-                lines: vec![
-                    Line::from(vec![
-                        Span::styled("  ", Style::default().bg(background)),
-                        Span::styled(
-                            status_icon(agent.agent_status, config.status_indicators),
-                            Style::default()
-                                .fg(if endpoint.stale() {
-                                    palette.overlay0
-                                } else {
-                                    status_color(agent.agent_status, palette)
-                                })
-                                .bg(background)
-                                .add_modifier(dim),
-                        ),
-                        Span::styled(" ", Style::default().bg(background)),
-                        Span::styled(
-                            crate::ui::truncate_end(
-                                &format!("{} · {primary}", endpoint.label),
-                                usize::from(content_width.saturating_sub(5)),
-                            ),
-                            Style::default()
-                                .fg(foreground)
-                                .bg(background)
-                                .add_modifier(Modifier::BOLD | dim),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        crate::ui::truncate_end(
-                            &format!("  {}", detail.join(" · ")),
-                            usize::from(content_width),
-                        ),
-                        Style::default()
-                            .fg(palette.overlay0)
-                            .bg(background)
-                            .add_modifier(dim),
-                    )),
-                ],
-                background,
-                target: Some(ClientMobileTarget::Agent {
-                    endpoint_id: endpoint.endpoint_id.clone(),
-                    pane_id: agent.pane_id.clone(),
-                }),
-            });
-        }
-    }
-
-    items.push(MobileItem::section("spaces", palette));
-    items.push(MobileItem::action(
-        "  + new workspace",
-        ClientMobileTarget::NewWorkspace,
-        palette,
-    ));
+    let mut items = vec![
+        MobileItem::section("spaces", palette),
+        MobileItem::action(
+            "  + new workspace",
+            ClientMobileTarget::NewWorkspace,
+            palette,
+        ),
+    ];
     for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
         for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
             let Some(workspace) = endpoint.snapshot.workspaces.get(entry.index) else {
@@ -879,8 +811,17 @@ fn mobile_items(
         }
     }
 
+    items
+}
+
+fn mobile_tab_items(
+    snapshot: &ClientShellSnapshot,
+    active_endpoint_id: &ClientEndpointId,
+    palette: &Palette,
+    content_width: u16,
+) -> Vec<MobileItem> {
+    let mut items = vec![MobileItem::section("tabs", palette)];
     if let Some(workspace_id) = snapshot.focused_workspace_id.as_deref() {
-        items.push(MobileItem::section("tabs", palette));
         items.push(MobileItem::action(
             "  + new tab",
             ClientMobileTarget::NewTab,
@@ -921,9 +862,14 @@ fn mobile_items(
                 }),
             });
         }
+    } else {
+        items.push(MobileItem::empty("  no workspace", palette));
     }
+    items
+}
 
-    items.push(MobileItem::section("menu", palette));
+fn mobile_global_items(snapshot: &ClientShellSnapshot, palette: &Palette) -> Vec<MobileItem> {
+    let mut items = vec![MobileItem::section("menu", palette)];
     for (index, (label, _)) in super::global_menu::global_menu_items(snapshot)
         .into_iter()
         .enumerate()
@@ -946,29 +892,44 @@ impl ClientShellState {
         mouse: crossterm::event::MouseEvent,
         outcome: &mut ClientShellInput,
     ) -> bool {
-        let mobile = self
-            .last_composed_size
-            .is_some_and(|(cols, rows)| !self.layout(cols, rows).mobile_header.is_empty());
-        if !mobile || self.overlay.is_some() {
+        if !self.mobile_layout_active() || self.overlay.is_some() {
             return false;
         }
         use crossterm::event::{MouseButton, MouseEventKind};
         let point = (mouse.column, mouse.row);
-        if self.mode != ClientShellMode::Navigate {
-            if matches!(
+        let pressed_menu = if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && matches!(
                 self.mode,
-                ClientShellMode::Terminal | ClientShellMode::Resize
-            ) && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && super::contains(self.hits.mobile_switch, point)
-            {
+                ClientShellMode::Terminal | ClientShellMode::Resize | ClientShellMode::Navigate
+            ) {
+            ClientMobileMenu::ALL
+                .into_iter()
+                .zip(self.hits.mobile_buttons)
+                .find_map(|(menu, rect)| super::contains(rect, point).then_some(menu))
+        } else {
+            None
+        };
+        if let Some(menu) = pressed_menu {
+            if self.mode == ClientShellMode::Navigate && self.mobile_menu == menu {
+                self.cancel_navigate(outcome);
+            } else {
+                self.mobile_menu = menu;
                 self.mobile_switcher_scroll = 0;
+                self.hits.mobile_targets.clear();
+                self.hits.mobile_max_scroll = 0;
                 self.reveal_mobile_workspace = false;
                 self.pending_workspace_highlight = None;
                 self.mode = ClientShellMode::Navigate;
-                self.navigate_workspace_id = self.focused_navigation_target();
+                self.navigate_workspace_id = if menu == ClientMobileMenu::Spaces {
+                    self.focused_navigation_target()
+                } else {
+                    None
+                };
                 outcome.repaint = true;
-                return true;
             }
+            return true;
+        }
+        if self.mode != ClientShellMode::Navigate {
             return false;
         }
 
@@ -990,12 +951,6 @@ impl ClientShellState {
             _ => return true,
         }
 
-        if super::contains(self.hits.mobile_close, point) {
-            self.mode = ClientShellMode::Terminal;
-            self.navigate_workspace_id = None;
-            outcome.repaint = true;
-            return true;
-        }
         let target = self
             .hits
             .mobile_targets

@@ -1004,6 +1004,7 @@ impl ClientShellState {
                 self.accept_close_confirmation(outcome);
             } else if key.code == KeyCode::Esc {
                 self.overlay = None;
+                self.mobile_menu = ClientMobileMenu::Spaces;
                 self.mode = ClientShellMode::Navigate;
                 self.navigate_workspace_id = self.focused_navigation_target();
                 self.reveal_navigation_workspace = true;

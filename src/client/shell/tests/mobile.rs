@@ -1,7 +1,105 @@
 use super::*;
 
+fn mobile_row(frame: &FrameData, row: u16) -> String {
+    let width = usize::from(frame.width);
+    let start = usize::from(row) * width;
+    frame.cells[start..start + width]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect()
+}
+
+fn click_mobile_button(
+    state: &mut ClientShellState,
+    header: &str,
+    label: &str,
+) -> ClientShellInput {
+    let start = header
+        .find(label)
+        .unwrap_or_else(|| panic!("missing {label} in top row: {header:?}"));
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: header[..start].chars().count() as u16,
+        row: 0,
+        modifiers: KeyModifiers::empty(),
+    })])
+}
+
 #[test]
-fn navigate_update_status_uses_released_desktop_and_mobile_placement() {
+fn narrow_menu_buttons_switch_categories_without_exposing_other_rows() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let header = mobile_row(&state.compose(44, 20).unwrap(), 0);
+    let categories = [
+        ("Agents", "no agents"),
+        ("Machines", "Local"),
+        ("Tabs", "+ new tab"),
+        ("Spaces", "+ new workspace"),
+        ("⋯", "settings"),
+    ];
+    assert!(!header.to_ascii_lowercase().contains("switch"));
+
+    for (label, expected) in categories {
+        assert!(click_mobile_button(&mut state, &header, label).repaint);
+        let frame = state.compose(44, 20).unwrap();
+        assert_eq!(mobile_row(&frame, 0), header);
+        let body = (2..frame.height)
+            .map(|row| mobile_row(&frame, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains(expected), "{label} menu: {body}");
+        for (_, unexpected) in categories {
+            if unexpected != expected && !(label == "Spaces" && unexpected == "Local") {
+                assert!(!body.contains(unexpected), "{label} menu: {body}");
+            }
+        }
+    }
+
+    click_mobile_button(&mut state, &header, "⋯");
+    let frame = state.compose(44, 20).unwrap();
+    assert!(!(2..frame.height).any(|row| mobile_row(&frame, row).contains("settings")));
+
+    click_mobile_button(&mut state, &header, "Tabs");
+    state.compose(44, 20).unwrap();
+    let enter = state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        KeyCode::Enter,
+        KeyModifiers::empty(),
+    ))]);
+    assert!(enter.actions.is_empty(), "Tabs must not focus a workspace");
+    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        KeyCode::Esc,
+        KeyModifiers::empty(),
+    ))]);
+    let frame = state.compose(44, 20).unwrap();
+    assert!(!(2..frame.height).any(|row| mobile_row(&frame, row).contains("+ new tab")));
+}
+
+#[test]
+fn narrow_menu_keeps_every_button_clickable_when_labels_shrink() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+
+    let header = mobile_row(&state.compose(10, 20).unwrap(), 0);
+    for (button, title) in [
+        ("A", "agents"),
+        ("M", "machines"),
+        ("T", "tabs"),
+        ("S", "spaces"),
+        ("⋯", "menu"),
+    ] {
+        assert!(click_mobile_button(&mut state, &header, button).repaint);
+        let frame = state.compose(10, 20).unwrap();
+        assert!(
+            (2..frame.height).any(|row| mobile_row(&frame, row).contains(title)),
+            "clicking {button} must open {title}"
+        );
+    }
+}
+
+#[test]
+fn navigate_update_status_uses_desktop_bar_and_mobile_overflow() {
     let mut config = ClientShellConfig::from_config(&Config::default());
     config.tab_bar_position = crate::config::TabBarPositionConfig::Bottom;
     config.hide_tab_bar_when_single_tab = false;
@@ -47,7 +145,20 @@ fn navigate_update_status_uses_released_desktop_and_mobile_placement() {
     let top = state.compose(106, 30).expect("top-tab update shell");
     assert!(row_text(&top, 29).contains("update ready"));
 
-    let mobile = state.compose(44, 30).expect("mobile update shell");
+    let spaces = state.compose(44, 30).expect("mobile spaces menu");
+    let header = mobile_row(&spaces, 0);
+    let overflow = spaces
+        .cells
+        .iter()
+        .position(|cell| cell.symbol == "⋯")
+        .unwrap();
+    assert_eq!(
+        spaces.to_ratatui_buffer().unwrap()[(overflow as u16, 0)].fg,
+        state.config.palette.accent
+    );
+    assert!(!(2..spaces.height).any(|row| mobile_row(&spaces, row).contains("update ready")));
+    click_mobile_button(&mut state, &header, "⋯");
+    let mobile = state.compose(44, 30).expect("mobile overflow menu");
     let mobile_text = mobile
         .cells
         .iter()
@@ -88,6 +199,7 @@ fn mobile_switcher_can_activate_an_online_saved_machine() {
     remote.boot_id = "remote-boot".into();
     state.set_endpoint_snapshot(&endpoint_id, Box::new(remote));
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Machines;
 
     let frame = state.compose(44, 30).expect("mobile machine switcher");
     let text = frame
@@ -152,6 +264,7 @@ fn mobile_switcher_can_activate_an_online_saved_machine() {
     state.mark_endpoint_disconnected(&endpoint_id);
     state.receive_endpoint_unavailable("network lost".into());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Machines;
     let stale = state.compose(44, 30).expect("stale mobile switcher");
     let text = stale
         .cells
@@ -169,23 +282,14 @@ fn mobile_shell_controls_remain_clickable_when_pane_mouse_capture_is_disabled() 
     let mut state = ClientShellState::new(config);
     state.set_snapshot(Box::new(snapshot()));
     state.set_pane_surface(surface());
-    state.compose(44, 20).expect("mobile header");
-    assert!(!state.hits.mobile_switch.is_empty());
-    let switch = state.hits.mobile_switch;
-    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: switch.x,
-        row: switch.y,
-        modifiers: KeyModifiers::empty(),
-    })]);
-    assert_eq!(state.mode, ClientShellMode::Navigate);
-    state.compose(44, 20).expect("mobile switcher");
-    assert!(!state.hits.mobile_close.is_empty());
-    assert!(!state.hits.mobile_targets.is_empty());
+    let header = mobile_row(&state.compose(44, 20).unwrap(), 0);
+    click_mobile_button(&mut state, &header, "Tabs");
+    let frame = state.compose(44, 20).unwrap();
+    assert!((2..frame.height).any(|row| mobile_row(&frame, row).contains("+ new tab")));
 }
 
 #[test]
-fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
+fn mobile_header_preserves_status_and_menu_rows_focus_stable_targets() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut projected = snapshot();
     projected.agents.push(ClientShellAgent {
@@ -214,16 +318,11 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
     state.set_pane_surface(projected_surface);
 
     let header = state.compose(44, 20).expect("mobile header");
-    let header_text = header
-        .cells
-        .iter()
-        .map(|cell| cell.symbol.as_str())
-        .collect::<String>();
-    assert!(header_text.contains("client-shell"));
-    assert!(header_text.contains("tab 1"));
-    assert!(header_text.contains("blocked"));
-    assert!(header_text.contains("switch"));
-    assert_eq!(state.hits.mobile_switch, Rect::new(34, 0, 10, 2));
+    let nav = mobile_row(&header, 0);
+    let status = mobile_row(&header, 1);
+    assert!(status.contains("client-shell"), "{status}");
+    assert!(status.contains("tab 1"), "{status}");
+    assert!(status.contains("blocked"), "{status}");
 
     let click = |rect: Rect| {
         RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -233,7 +332,7 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
             modifiers: KeyModifiers::empty(),
         })
     };
-    let opened = state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    let opened = click_mobile_button(&mut state, &nav, "Spaces");
     assert!(opened.repaint);
     assert_eq!(state.mode, ClientShellMode::Navigate);
     let switcher = state.compose(44, 20).expect("mobile switcher");
@@ -251,20 +350,6 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
         !switcher_text.contains('X'),
         "switcher must clear the pane surface"
     );
-    for expected in [
-        "switch",
-        "close",
-        "agents",
-        "spaces",
-        "+ new workspace",
-        "tabs",
-        "+ new tab",
-        "menu",
-        "settings",
-        "detach",
-    ] {
-        assert!(switcher_text.contains(expected), "missing {expected}");
-    }
     let workspace_hit = state
         .hits
         .mobile_targets
@@ -291,7 +376,7 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
     )));
 
     state.compose(44, 20).expect("restored mobile header");
-    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    click_mobile_button(&mut state, &nav, "Agents");
     state.compose(44, 20).expect("agent switcher");
     let agent_hit = state
         .hits
@@ -317,7 +402,7 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
     )));
 
     state.compose(44, 20).expect("restored mobile header");
-    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    click_mobile_button(&mut state, &nav, "Tabs");
     state.compose(44, 20).expect("tab switcher");
     let tab_hit = state
         .hits
@@ -402,8 +487,14 @@ fn mobile_background_workspace_uses_its_own_active_tab_status() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("feature · tab two · 2/2"), "{text}");
-    assert!(text.contains("2 · logs"), "{text}");
-    assert!(!text.contains("7 · logs"), "{text}");
+    let header = mobile_row(&frame, 0);
+    click_mobile_button(&mut state, &header, "Tabs");
+    let tabs = state.compose(44, 20).unwrap();
+    assert!((2..tabs.height).any(|row| mobile_row(&tabs, row).contains("2 · logs")));
+    assert!(!(2..tabs.height).any(|row| {
+        let text = mobile_row(&tabs, row);
+        text.contains("7 · logs") || text.contains("1 · one") || text.contains("2 · two")
+    }));
 }
 
 #[test]
@@ -424,6 +515,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     };
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Tabs;
     state.compose(44, 20).expect("mobile create switcher");
     let new_tab = state
         .hits
@@ -447,6 +539,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     assert_eq!(state.mode, ClientShellMode::Terminal);
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Spaces;
     state.compose(44, 20).expect("mobile workspace switcher");
     let new_workspace = state
         .hits
@@ -472,6 +565,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     assert_eq!(state.mode, ClientShellMode::Terminal);
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Menu;
     state.compose(44, 20).expect("mobile menu switcher");
     let settings = state
         .hits
@@ -504,6 +598,7 @@ fn mobile_menu_keeps_inert_notes_open_and_cancel_without_workspace_in_navigate()
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Menu;
     state.compose(44, 20).expect("mobile switcher");
     let inert_notes = state
         .hits
@@ -616,13 +711,8 @@ fn mobile_switcher_scroll_close_and_width_transition_clear_mobile_hits() {
     }
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
-    state.compose(44, 10).expect("mobile header");
-    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: state.hits.mobile_switch.x,
-        row: state.hits.mobile_switch.y,
-        modifiers: KeyModifiers::empty(),
-    })]);
+    let header = mobile_row(&state.compose(44, 10).unwrap(), 0);
+    click_mobile_button(&mut state, &header, "Spaces");
     state.compose(44, 10).expect("mobile switcher");
     let wheel = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -652,24 +742,24 @@ fn mobile_switcher_scroll_close_and_width_transition_clear_mobile_hits() {
             ClientMobileTarget::Workspace { workspace_id, .. } if workspace_id == "ws_8"
         )
     }));
-    let close = state.hits.mobile_close;
-    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: close.x,
-        row: close.y,
-        modifiers: KeyModifiers::empty(),
-    })]);
+    click_mobile_button(&mut state, &header, "Tabs");
+    state.compose(44, 10).unwrap();
+    click_mobile_button(&mut state, &header, "Spaces");
+    let frame = state.compose(44, 10).unwrap();
+    assert!((2..frame.height).any(|row| mobile_row(&frame, row).contains("+ new workspace")));
+    click_mobile_button(&mut state, &header, "Spaces");
     assert_eq!(state.mode, ClientShellMode::Terminal);
     assert!(state.navigate_workspace_id.is_none());
 
+    click_mobile_button(&mut state, &header, "Tabs");
+    state.compose(44, 10).unwrap();
     state.compose(80, 20).expect("desktop transition");
-    assert!(state.hits.mobile_switch.is_empty());
-    assert!(state.hits.mobile_close.is_empty());
+    assert_eq!(state.mode, ClientShellMode::Terminal);
+    assert!(state.hits.mobile_buttons.iter().all(|rect| rect.is_empty()));
     assert!(state.hits.mobile_targets.is_empty());
 
     state.mode = ClientShellMode::Navigate;
     let short = state.compose(44, 2).expect("short mobile switcher");
-    assert_eq!(short.cells[0].symbol, "─");
-    assert!(state.hits.mobile_close.is_empty());
+    assert_eq!(mobile_row(&short, 0), header);
     assert!(state.hits.mobile_targets.is_empty());
 }

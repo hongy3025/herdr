@@ -256,6 +256,7 @@ pub(super) fn render_shell(
     layout: ClientShellLayout,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    mobile_menu: Option<ClientMobileMenu>,
     mut state: ShellRenderState<'_>,
 ) -> ShellHitMap {
     let mut hits = ShellHitMap::default();
@@ -265,6 +266,7 @@ pub(super) fn render_shell(
             layout.mobile_header,
             snapshot,
             config,
+            mobile_menu,
             &mut hits,
         );
     }

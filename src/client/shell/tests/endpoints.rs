@@ -2763,6 +2763,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         .expect("remote snapshot")
         .agents = vec![agent("remote agent", AgentStatus::Working, 2)];
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Agents;
     state.compose(44, 30).expect("mobile switcher");
     let remote_agent = state
         .hits
@@ -2797,6 +2798,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
     ));
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_menu = ClientMobileMenu::Spaces;
     state.compose(44, 30).expect("mobile switcher");
     let remote_workspace = state
         .hits

@@ -61,6 +61,26 @@ pub(super) struct ClientShellLayout {
     pub pane_surface: Rect,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ClientMobileMenu {
+    Agents,
+    Machines,
+    Tabs,
+    #[default]
+    Spaces,
+    Menu,
+}
+
+impl ClientMobileMenu {
+    pub(super) const ALL: [Self; 5] = [
+        Self::Agents,
+        Self::Machines,
+        Self::Tabs,
+        Self::Spaces,
+        Self::Menu,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClientMobileTarget {
     Machine(ClientEndpointId),
@@ -110,8 +130,7 @@ pub(super) struct ShellHitMap {
     pub(super) new_tab: Rect,
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
-    pub(super) mobile_switch: Rect,
-    pub(super) mobile_close: Rect,
+    pub(super) mobile_buttons: [Rect; ClientMobileMenu::ALL.len()],
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
     pub(super) mobile_max_scroll: usize,
     pub(super) global_launcher: Rect,
@@ -899,6 +918,7 @@ pub(crate) struct ClientShellState {
     pub(super) agent_scroll: usize,
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
+    pub(super) mobile_menu: ClientMobileMenu,
     pub(super) mobile_switcher_scroll: usize,
     pub(super) reveal_focused_workspace: bool,
     pub(super) reveal_mobile_workspace: bool,
@@ -1076,6 +1096,7 @@ impl ClientShellState {
             agent_scroll: 0,
             pending_agent_reveal: None,
             tab_scroll: 0,
+            mobile_menu: ClientMobileMenu::default(),
             mobile_switcher_scroll: 0,
             reveal_focused_workspace: true,
             reveal_mobile_workspace: false,
@@ -1265,6 +1286,7 @@ impl ClientShellState {
         self.workspace_scroll = 0;
         self.agent_scroll = 0;
         self.tab_scroll = 0;
+        self.mobile_menu = ClientMobileMenu::default();
         self.mobile_switcher_scroll = 0;
         self.reveal_focused_workspace = true;
         self.reveal_mobile_workspace = false;
@@ -1531,7 +1553,10 @@ impl ClientShellState {
                 }
             }
         }
-        if self.mode == ClientShellMode::Navigate && self.navigate_workspace_id.is_none() {
+        if self.mode == ClientShellMode::Navigate
+            && self.mobile_menu == ClientMobileMenu::Spaces
+            && self.navigate_workspace_id.is_none()
+        {
             self.navigate_workspace_id = snapshot
                 .focused_workspace_id
                 .as_deref()

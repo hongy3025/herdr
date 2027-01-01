@@ -166,6 +166,14 @@ impl ClientShellState {
     ) -> Option<crate::client::frame_output::ComposedFrame> {
         self.last_composed_at = Some(std::time::Instant::now());
         self.selection_repaint_deadline = None;
+        if cols > self.config.mobile_width_threshold && self.mobile_menu != ClientMobileMenu::Spaces
+        {
+            self.mobile_menu = ClientMobileMenu::Spaces;
+            if self.mode == ClientShellMode::Navigate {
+                self.mode = self.copy_or_terminal_mode();
+                self.navigate_workspace_id = None;
+            }
+        }
         if self.last_composed_size != Some((cols, rows)) && self.mode == ClientShellMode::Navigate {
             self.reveal_navigation_workspace = true;
             self.reveal_mobile_workspace = true;
@@ -209,6 +217,10 @@ impl ClientShellState {
             return None;
         }
         let layout = self.layout(cols, rows);
+        let mobile_menu = (!layout.mobile_header.is_empty()
+            && self.mode == ClientShellMode::Navigate
+            && self.overlay.is_none())
+        .then_some(self.mobile_menu);
         if self.last_tab_bar_width != Some(layout.tab_bar.width) {
             self.last_tab_bar_width = Some(layout.tab_bar.width);
             self.reveal_focused_tab = true;
@@ -233,6 +245,7 @@ impl ClientShellState {
             layout,
             snapshot,
             &self.config,
+            mobile_menu,
             render::ShellRenderState {
                 machine_diagnostics: &self.machine_diagnostics,
                 endpoints: &self.endpoints,
@@ -339,9 +352,7 @@ impl ClientShellState {
         } else {
             layout.pane_surface
         };
-        let mobile_navigate_panel = !layout.mobile_header.is_empty()
-            && self.mode == ClientShellMode::Navigate
-            && self.endpoint_error.is_none();
+        let mobile_navigate_panel = mobile_menu.is_some() && self.endpoint_error.is_none();
         let mode_bar = if mobile_navigate_panel || self.overlay.is_some() {
             None
         } else {
@@ -490,15 +501,15 @@ impl ClientShellState {
         {
             let cursor = frame.cursor.clone();
             let mut composed = frame.to_ratatui_buffer()?;
+            let notice_area = if layout.mobile_header.is_empty() {
+                composed.area
+            } else {
+                layout.pane_surface
+            };
             if let Some(diagnostic) = self.config_diagnostic.as_deref() {
-                let diagnostic_area = if layout.mobile_header.is_empty() {
-                    Rect::new(0, 0, cols, rows)
-                } else {
-                    layout.pane_surface
-                };
                 crate::ui::render_config_diagnostic_buffer(
                     &mut composed,
-                    diagnostic_area,
+                    notice_area,
                     diagnostic,
                     &self.config.palette,
                     |rect| occlusion.cover(rect),
@@ -507,10 +518,10 @@ impl ClientShellState {
             let lifecycle_offset = active_lifecycle.as_ref().map_or(0, |(label, status)| {
                 occlusion.cover(endpoint_notices::render_lifecycle_banner(
                     &mut composed,
-                    Rect::new(0, 0, cols, rows),
+                    notice_area,
                     label,
                     *status,
-                    u16::from(has_config_diagnostic) + layout.mobile_header.height,
+                    u16::from(has_config_diagnostic),
                     &self.config.palette,
                 ));
                 1
@@ -527,7 +538,7 @@ impl ClientShellState {
                 } else {
                     endpoint_notices::render_mobile_banner(
                         &mut composed,
-                        Rect::new(0, 0, cols, rows),
+                        notice_area,
                         notice,
                         has_config_diagnostic || lifecycle_offset > 0,
                         &self.config.palette,
@@ -546,7 +557,7 @@ impl ClientShellState {
                 } else {
                     notifications::render_mobile_notification_banner(
                         &mut composed,
-                        Rect::new(0, 0, cols, rows),
+                        notice_area,
                         notification,
                         has_config_diagnostic || lifecycle_offset > 0,
                         &self.config.palette,
@@ -618,15 +629,53 @@ impl ClientShellState {
                 });
             }
         }
-        if !layout.mobile_header.is_empty()
-            && self.mode == ClientShellMode::Navigate
-            && self.overlay.is_none()
-        {
+        if let Some(menu) = mobile_menu {
             let mut composed = frame.to_ratatui_buffer()?;
-            occlusion.cover(composed.area);
+            let area = layout.pane_surface;
+            occlusion.cover(area);
+            ratatui::widgets::Widget::render(ratatui::widgets::Clear, area, &mut composed);
+            composed.set_style(area, Style::default().bg(self.config.palette.panel_bg));
+            let mut viewport_top = area.y;
+            let mut viewport_bottom = mode_bar.map_or(area.bottom(), |bar| bar.y);
+            if let Some((label, status)) = active_lifecycle.as_ref() {
+                let banner = endpoint_notices::render_lifecycle_banner(
+                    &mut composed,
+                    area,
+                    label,
+                    *status,
+                    0,
+                    &self.config.palette,
+                );
+                viewport_top = viewport_top.saturating_add(banner.height);
+            }
+            self.hits.notification_toast = Rect::default();
+            if let Some(notice) = self.visible_endpoint_notice.as_ref() {
+                let notice_area = Rect::new(
+                    area.x,
+                    viewport_top,
+                    area.width,
+                    viewport_bottom.saturating_sub(viewport_top),
+                );
+                self.hits.notification_toast = endpoint_notices::render_mobile_banner(
+                    &mut composed,
+                    notice_area,
+                    notice,
+                    false,
+                    &self.config.palette,
+                );
+                if !self.hits.notification_toast.is_empty() {
+                    viewport_bottom = self.hits.notification_toast.y;
+                }
+            }
             super::mobile::render_mobile_switcher(
                 &mut composed,
-                Rect::new(0, 0, cols, rows),
+                Rect::new(
+                    area.x,
+                    viewport_top,
+                    area.width,
+                    viewport_bottom.saturating_sub(viewport_top),
+                ),
+                menu,
                 snapshot,
                 &self.endpoints,
                 &self.active_endpoint_id,
@@ -638,25 +687,6 @@ impl ClientShellState {
                 &mut self.reveal_mobile_workspace,
                 &mut self.hits,
             );
-            if let Some((label, status)) = active_lifecycle.as_ref() {
-                let _ = endpoint_notices::render_lifecycle_banner(
-                    &mut composed,
-                    Rect::new(0, 0, cols, rows),
-                    label,
-                    *status,
-                    2,
-                    &self.config.palette,
-                );
-            }
-            if let Some(notice) = self.visible_endpoint_notice.as_ref() {
-                self.hits.notification_toast = endpoint_notices::render_mobile_banner(
-                    &mut composed,
-                    Rect::new(0, 0, cols, rows),
-                    notice,
-                    active_lifecycle.is_some(),
-                    &self.config.palette,
-                );
-            }
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
             self.hits.panes.clear();
             self.hits.pane_splits.clear();
