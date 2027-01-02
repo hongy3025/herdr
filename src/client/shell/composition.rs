@@ -46,8 +46,7 @@ impl ClientShellState {
                 ClientMobileTarget::Scope(_)
                     | ClientMobileTarget::Workspace(_)
                     | ClientMobileTarget::WorkspaceInfo(_)
-                    | ClientMobileTarget::SpaceTab { .. }
-                    | ClientMobileTarget::SpaceTabsToggle
+                    | ClientMobileTarget::SpacePanesToggle
                     | ClientMobileTarget::ScopedPane { .. }
             )
         });

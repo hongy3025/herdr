@@ -337,21 +337,20 @@ impl ClientShellState {
         true
     }
 
-    pub(super) fn focus_spaces_container(
+    pub(super) fn focus_spaces_workspace(
         &mut self,
         workspace: &WorkspaceNavigationTarget,
-        tab_id: Option<&str>,
         outcome: &mut ClientShellInput,
     ) -> bool {
         if !self.endpoint_is_online(&workspace.endpoint_id) {
             return false;
         }
-        let target = workspace.focus_target(tab_id, self.spaces_visit);
+        let target = workspace.focus_target(self.spaces_visit);
         if self.focus_or_activate(workspace.endpoint_id.clone(), target, outcome) {
             true
         } else {
             outcome.repaint |= self.receive_endpoint_unavailable(
-                "This workspace or tab changed or cannot be opened on this server.".into(),
+                "This workspace changed or cannot be opened on this server.".into(),
             );
             false
         }
@@ -364,7 +363,6 @@ impl ClientShellState {
     ) -> bool {
         if let ClientEndpointFocusTarget::ContainerAtConnection {
             workspace_id,
-            tab_id,
             generation,
             ..
         } = target
@@ -390,12 +388,6 @@ impl ClientShellState {
                             .workspaces
                             .iter()
                             .any(|workspace| &workspace.workspace_id == workspace_id)
-                        && tab_id.as_ref().is_none_or(|id| {
-                            snapshot
-                                .tabs
-                                .iter()
-                                .any(|tab| &tab.tab_id == id && &tab.workspace_id == workspace_id)
-                        })
                 });
         }
         self.pane_focus_target_is_current(endpoint_id, target)

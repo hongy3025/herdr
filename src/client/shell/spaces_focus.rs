@@ -61,7 +61,7 @@ impl ClientShellState {
             self.spaces_focus = None;
             if result.is_some() {
                 self.receive_endpoint_unavailable(
-                    "Server did not confirm the requested workspace or tab.".into(),
+                    "Server did not confirm the requested workspace.".into(),
                 );
             }
         }
@@ -128,7 +128,7 @@ impl ClientShellState {
             .is_some()
         {
             self.receive_endpoint_unavailable(
-                "Timed out waiting for the selected workspace or tab.".into(),
+                "Timed out waiting for the selected workspace.".into(),
             );
             true
         } else {

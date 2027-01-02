@@ -534,15 +534,22 @@ fn stale_response_boot_is_not_consumed() {
 }
 
 #[test]
-fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
+fn spaces_workspace_focus_revalidates_the_destination_after_source_release() {
     use crate::api::schema::{AgentStatus, Method, Request};
     use crate::client::shell::ClientEndpointFocusTarget;
     use crate::client::shell_runtime::{
         select_endpoint_before_activation, selected_endpoint_needing_surface,
     };
-    use crate::protocol::{ClientMessage, ClientShellTab, ClientShellWorkspace};
+    use crate::protocol::{ClientMessage, ClientShellWorkspace};
 
-    for change in ["none", "boot", "generation", "tab", "method", "offline"] {
+    for change in [
+        "none",
+        "boot",
+        "generation",
+        "workspace",
+        "method",
+        "offline",
+    ] {
         let (mut shell, mut endpoints, _, remote_sent) = shell_and_registry();
         let endpoint = endpoint();
         let ClientEndpointId::Ssh(id) = &endpoint else {
@@ -571,21 +578,10 @@ fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
             focused: false,
             agent_status: AgentStatus::Idle,
         });
-        projection.tabs.push(ClientShellTab {
-            tab_id: "tab_1".into(),
-            workspace_id: "ws_1".into(),
-            number: 1,
-            label: "deploy".into(),
-            custom_label: true,
-            zoomed: false,
-            focused: false,
-            agent_status: AgentStatus::Idle,
-        });
         shell.set_endpoint_snapshot_for_generation(&endpoint, 7, Box::new(projection.clone()));
-        shell.set_endpoint_methods_for(&endpoint, Some(vec!["tab.focus".into()]));
+        shell.set_endpoint_methods_for(&endpoint, Some(vec!["workspace.focus".into()]));
         let focus = ClientEndpointFocusTarget::ContainerAtConnection {
             workspace_id: "ws_1".into(),
-            tab_id: Some("tab_1".into()),
             boot_id: "remote-boot".into(),
             generation: Some(7),
             visit: 0,
@@ -605,10 +601,8 @@ fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
         projection.revision += 1;
         match change {
             "boot" => projection.boot_id = "restarted".into(),
-            "tab" => projection.tabs.clear(),
-            "method" => {
-                shell.set_endpoint_methods_for(&endpoint, Some(vec!["workspace.focus".into()]))
-            }
+            "workspace" => projection.workspaces.clear(),
+            "method" => shell.set_endpoint_methods_for(&endpoint, Some(vec!["tab.focus".into()])),
             "offline" => shell.set_endpoint_status(&endpoint, ClientEndpointStatus::Reconnecting),
             _ => {}
         }
@@ -630,7 +624,7 @@ fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
             assert!(wire.iter().any(|message| {
                 matches!(message, ClientMessage::ClientShellEndpointRequest { boot_id, request }
                     if boot_id == "remote-boot" && serde_json::from_str::<Request>(request).is_ok_and(|request|
-                        matches!(request.method, Method::TabFocus(target) if target.tab_id == "tab_1")
+                        matches!(request.method, Method::WorkspaceFocus(target) if target.workspace_id == "ws_1")
                     ))
             }));
         } else {
@@ -640,7 +634,7 @@ fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
             );
             assert!(wire.is_empty(), "{change}: {wire:?}");
             // The later snapshot that makes the remote ready must not revive the
-            // failed tab click as a plain machine activation.
+            // failed workspace click as a plain machine activation.
             endpoints.set_surface_active(&ClientEndpointId::Local, true);
             endpoints.unfreeze_input();
             shell.set_endpoint_status(&endpoint, ClientEndpointStatus::Online);

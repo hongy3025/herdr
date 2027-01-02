@@ -164,12 +164,8 @@ impl FocusProof {
                 }
                 ReplacementFocus::Target(ClientEndpointFocusTarget::ContainerAtConnection {
                     workspace_id,
-                    tab_id,
                     ..
-                }) => {
-                    workspace_id == &actual.workspace_id
-                        && tab_id.as_ref().is_none_or(|id| id == &actual.tab_id)
-                }
+                }) => workspace_id == &actual.workspace_id,
                 ReplacementFocus::Target(
                     ClientEndpointFocusTarget::Pane(id)
                     | ClientEndpointFocusTarget::PaneAtBoot { pane_id: id, .. },

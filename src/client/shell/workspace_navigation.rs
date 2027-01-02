@@ -75,14 +75,9 @@ impl WorkspaceNavigationTarget {
         &self.endpoint_id == endpoint_id && self.workspace_id == workspace_id
     }
 
-    pub(super) fn focus_target(
-        &self,
-        tab_id: Option<&str>,
-        visit: u64,
-    ) -> ClientEndpointFocusTarget {
+    pub(super) fn focus_target(&self, visit: u64) -> ClientEndpointFocusTarget {
         ClientEndpointFocusTarget::ContainerAtConnection {
             workspace_id: self.workspace_id.clone(),
-            tab_id: tab_id.map(str::to_owned),
             boot_id: self.boot_id.clone(),
             generation: self.generation,
             visit,

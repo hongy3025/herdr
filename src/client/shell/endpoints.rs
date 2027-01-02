@@ -38,7 +38,6 @@ pub(crate) enum ClientEndpointFocusTarget {
     Pane(String),
     ContainerAtConnection {
         workspace_id: String,
-        tab_id: Option<String>,
         boot_id: String,
         generation: Option<u64>,
         visit: u64,
@@ -68,10 +67,9 @@ impl ClientEndpointFocusTarget {
         snapshot: &ClientShellSnapshot,
         generation: Option<u64>,
     ) -> bool {
-        matches!(self, Self::ContainerAtConnection { workspace_id, tab_id, generation: expected, .. }
+        matches!(self, Self::ContainerAtConnection { workspace_id, generation: expected, .. }
             if generation == *expected && self.matches_boot(&snapshot.boot_id)
-                && snapshot.focused_workspace_id.as_ref() == Some(workspace_id)
-                && tab_id.as_ref().is_none_or(|id| snapshot.focused_tab_id.as_ref() == Some(id)))
+                && snapshot.focused_workspace_id.as_ref() == Some(workspace_id))
     }
 
     pub(crate) fn pane_jump_id(&self) -> Option<u64> {
@@ -96,10 +94,7 @@ impl ClientEndpointFocusTarget {
 
     pub(crate) fn container_method_name(&self) -> Option<&'static str> {
         match self {
-            Self::ContainerAtConnection {
-                tab_id: Some(_), ..
-            } => Some("tab.focus"),
-            Self::ContainerAtConnection { tab_id: None, .. } => Some("workspace.focus"),
+            Self::ContainerAtConnection { .. } => Some("workspace.focus"),
             _ => None,
         }
     }
@@ -107,19 +102,12 @@ impl ClientEndpointFocusTarget {
     pub(crate) fn method(&self) -> crate::api::schema::Method {
         use crate::api::schema::{Method, PaneTarget, TabTarget, WorkspaceTarget};
         match self {
-            Self::Workspace(workspace_id)
-            | Self::ContainerAtConnection {
-                workspace_id,
-                tab_id: None,
-                ..
-            } => Method::WorkspaceFocus(WorkspaceTarget {
-                workspace_id: workspace_id.clone(),
-            }),
-            Self::Tab(tab_id)
-            | Self::ContainerAtConnection {
-                tab_id: Some(tab_id),
-                ..
-            } => Method::TabFocus(TabTarget {
+            Self::Workspace(workspace_id) | Self::ContainerAtConnection { workspace_id, .. } => {
+                Method::WorkspaceFocus(WorkspaceTarget {
+                    workspace_id: workspace_id.clone(),
+                })
+            }
+            Self::Tab(tab_id) => Method::TabFocus(TabTarget {
                 tab_id: tab_id.clone(),
             }),
             Self::Pane(pane_id) | Self::PaneAtBoot { pane_id, .. } => {
@@ -137,7 +125,6 @@ impl ClientEndpointFocusTarget {
                 Self::Workspace(expected)
                 | Self::ContainerAtConnection {
                     workspace_id: expected,
-                    tab_id: None,
                     ..
                 },
                 ResponseResult::WorkspaceInfo { workspace },
@@ -145,14 +132,6 @@ impl ClientEndpointFocusTarget {
             (Self::Tab(expected), ResponseResult::TabInfo { tab }) => {
                 tab.focused && &tab.tab_id == expected
             }
-            (
-                Self::ContainerAtConnection {
-                    workspace_id,
-                    tab_id: Some(expected),
-                    ..
-                },
-                ResponseResult::TabInfo { tab },
-            ) => tab.focused && &tab.tab_id == expected && &tab.workspace_id == workspace_id,
             (
                 Self::Pane(expected)
                 | Self::PaneAtBoot {

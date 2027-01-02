@@ -2860,7 +2860,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         outcome.actions.as_slice(),
         [ClientShellAction::ActivateEndpoint {
             endpoint_id: activated,
-            target: Some(ClientEndpointFocusTarget::ContainerAtConnection { workspace_id, tab_id: None, .. }),
+            target: Some(ClientEndpointFocusTarget::ContainerAtConnection { workspace_id, .. }),
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
 }

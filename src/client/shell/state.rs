@@ -96,11 +96,7 @@ pub(super) enum ClientMobileTarget {
     Machine(ClientEndpointId),
     NewWorkspace,
     Workspace(WorkspaceNavigationTarget),
-    SpaceTab {
-        workspace: WorkspaceNavigationTarget,
-        tab_id: String,
-    },
-    SpaceTabsToggle,
+    SpacePanesToggle,
     NewTab,
     Tab {
         endpoint_id: ClientEndpointId,

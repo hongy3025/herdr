@@ -340,7 +340,7 @@ pub(super) fn begin_endpoint_activation(
                 .is_some_and(|target| target.container_method_name().is_some())
             {
                 shell.receive_endpoint_unavailable(
-                    "The selected workspace or tab is no longer available.".into(),
+                    "The selected workspace is no longer available.".into(),
                 );
             }
         }

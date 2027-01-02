@@ -894,7 +894,7 @@ fn spaces_rejected_inline_pane_returns_to_the_directory_after_rollback() {
 }
 
 #[test]
-fn spaces_bound_tab_is_retained_while_input_is_frozen() {
+fn spaces_bound_workspace_is_retained_while_input_is_frozen() {
     let mut runtime = Runtime::new();
     runtime.client.reported_size = (44, 20);
     assert!(runtime.present(1, "a", &mut Vec::new()));
@@ -909,18 +909,14 @@ fn spaces_bound_tab_is_retained_while_input_is_frozen() {
         .navigation_target(&remote, &project.workspaces[0].workspace_id)
         .unwrap();
     let mut outcome = ClientShellInput::default();
-    assert!(runtime.shell().focus_spaces_container(
-        &scope,
-        Some(&project.tabs[0].tab_id),
-        &mut outcome
-    ));
+    assert!(runtime.shell().focus_spaces_workspace(&scope, &mut outcome));
     runtime.finish(outcome);
     assert!(wire.0.lock().unwrap().is_empty());
     runtime.endpoints.unfreeze_input();
     runtime.finish(ClientShellInput::default());
-    let command = wire.last_request(|method| matches!(method, Method::TabFocus(_)));
+    let command = wire.last_request(|method| matches!(method, Method::WorkspaceFocus(_)));
     assert!(
-        matches!(command.method, Method::TabFocus(tab) if tab.tab_id == project.tabs[0].tab_id)
+        matches!(command.method, Method::WorkspaceFocus(workspace) if workspace.workspace_id == project.workspaces[0].workspace_id)
     );
 }
 

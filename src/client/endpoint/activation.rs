@@ -74,7 +74,7 @@ impl PendingEndpointActivation {
                 })
         }) {
             return Err(ActivationBeginError::Preflight(
-                "The selected workspace or tab is no longer available.".into(),
+                "The selected workspace is no longer available.".into(),
             ));
         }
         let source_compatible = !source_available
@@ -1310,19 +1310,13 @@ impl PendingEndpointActivation {
             Some(crate::client::shell::ClientEndpointFocusTarget::Tab(tab_id)) => {
                 evidence.focused_tab_id.as_deref() == Some(tab_id)
             }
-            Some(crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id)) => {
-                evidence.focused_workspace_id.as_deref() == Some(workspace_id)
-            }
-            Some(crate::client::shell::ClientEndpointFocusTarget::ContainerAtConnection {
-                workspace_id,
-                tab_id,
-                ..
-            }) => {
-                evidence.focused_workspace_id.as_deref() == Some(workspace_id)
-                    && tab_id
-                        .as_ref()
-                        .is_none_or(|tab_id| evidence.focused_tab_id.as_deref() == Some(tab_id))
-            }
+            Some(
+                crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id)
+                | crate::client::shell::ClientEndpointFocusTarget::ContainerAtConnection {
+                    workspace_id,
+                    ..
+                },
+            ) => evidence.focused_workspace_id.as_deref() == Some(workspace_id),
             None => true,
         }
     }
