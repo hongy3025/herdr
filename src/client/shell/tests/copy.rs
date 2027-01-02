@@ -1432,6 +1432,7 @@ fn constrained_directory_opens_only_a_painted_row() {
             &state.endpoints,
             &state.active_endpoint_id,
             Rect::new(0, 2, 16, height),
+            true,
             &state.config.palette,
         )
         .expect("constrained Goto");

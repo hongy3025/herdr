@@ -73,22 +73,34 @@ pub(super) enum ClientMobileMenu {
 
 impl ClientMobileMenu {
     pub(super) const ALL: [Self; 5] = [
-        Self::Tabs,
         Self::Spaces,
         Self::Agents,
         Self::Machines,
         Self::Menu,
+        Self::Tabs,
     ];
+
+    pub(super) const fn button_index(self) -> usize {
+        match self {
+            Self::Spaces => 0,
+            Self::Agents => 1,
+            Self::Machines => 2,
+            Self::Menu => 3,
+            Self::Tabs => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClientMobileTarget {
     Machine(ClientEndpointId),
     NewWorkspace,
-    Workspace {
-        endpoint_id: ClientEndpointId,
-        workspace_id: String,
+    Workspace(WorkspaceNavigationTarget),
+    SpaceTab {
+        workspace: WorkspaceNavigationTarget,
+        tab_id: String,
     },
+    SpaceTabsToggle,
     NewTab,
     Tab {
         endpoint_id: ClientEndpointId,
@@ -679,6 +691,7 @@ impl ClientShellOverlay {
 pub(super) enum PendingEndpointKind {
     Generic,
     PaneJump,
+    ContainerFocus,
     ProductAnnouncementDismiss {
         version: String,
         id: String,
@@ -948,6 +961,10 @@ pub(crate) struct ClientShellState {
     pub(super) tab_scroll: usize,
     pub(super) mobile_menu: ClientMobileMenu,
     pub(super) mobile_navigation: super::mobile::MobileNavigation,
+    pub(super) spaces_expanded: bool,
+    pub(super) spaces_pointer: super::spaces_pointer::SpacesPointer,
+    pub(super) spaces_visit: u64,
+    pub(super) spaces_focus: Option<super::spaces_focus::SpacesFocus>,
     pub(super) mobile_switcher_scroll: usize,
     pub(super) reveal_focused_workspace: bool,
     pub(super) reveal_mobile_workspace: bool,
@@ -1137,6 +1154,10 @@ impl ClientShellState {
             tab_scroll: 0,
             mobile_menu: ClientMobileMenu::default(),
             mobile_navigation: Default::default(),
+            spaces_expanded: false,
+            spaces_pointer: Default::default(),
+            spaces_visit: 0,
+            spaces_focus: None,
             mobile_switcher_scroll: 0,
             reveal_focused_workspace: true,
             reveal_mobile_workspace: false,
@@ -1317,6 +1338,9 @@ impl ClientShellState {
 
     pub(super) fn reset_endpoint_projection(&mut self) {
         self.invalidate_hits();
+        self.spaces_pointer.cancel();
+        self.spaces_pointer.presented = false;
+        self.spaces_focus = None;
         self.pane_surface = None;
         self.pending_pane_surface = None;
         self.input_leases = ClientInputLeases::default();

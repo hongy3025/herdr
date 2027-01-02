@@ -38,7 +38,7 @@ impl PaneChoice {
         ))
     }
 
-    fn from_snapshot(
+    pub(super) fn from_snapshot(
         endpoint_id: &ClientEndpointId,
         generation: Option<u64>,
         snapshot: &ClientShellSnapshot,
@@ -162,6 +162,14 @@ impl FocusProof {
                 ReplacementFocus::Target(ClientEndpointFocusTarget::Tab(id)) => {
                     id == &actual.tab_id
                 }
+                ReplacementFocus::Target(ClientEndpointFocusTarget::ContainerAtConnection {
+                    workspace_id,
+                    tab_id,
+                    ..
+                }) => {
+                    workspace_id == &actual.workspace_id
+                        && tab_id.as_ref().is_none_or(|id| id == &actual.tab_id)
+                }
                 ReplacementFocus::Target(
                     ClientEndpointFocusTarget::Pane(id)
                     | ClientEndpointFocusTarget::PaneAtBoot { pane_id: id, .. },
@@ -179,6 +187,7 @@ struct PaneJump {
     cancelled: bool,
     projection_sync: Option<ProjectionSync>,
     dropped_input: bool,
+    spaces_visit: Option<u64>,
 }
 
 #[derive(Default)]
@@ -218,6 +227,13 @@ impl ClientShellState {
             .and_then(|endpoint| endpoint.snapshot.as_deref())
             .is_some_and(|snapshot| {
                 snapshot.boot_id == choice.key.boot_id
+                    && snapshot
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.workspace_id == choice.workspace_id)
+                    && snapshot.tabs.iter().any(|tab| {
+                        tab.tab_id == choice.tab_id && tab.workspace_id == choice.workspace_id
+                    })
                     && snapshot.panes.iter().any(|pane| {
                         pane.pane_id == choice.key.pane_id
                             && pane.workspace_id == choice.workspace_id
@@ -237,6 +253,11 @@ impl ClientShellState {
             );
             return false;
         }
+        let spaces_visit = (self.mobile_layout_active()
+            && self.mode == ClientShellMode::Navigate
+            && self.mobile_menu == ClientMobileMenu::Spaces
+            && self.spaces_expanded)
+            .then_some(self.spaces_visit);
         let navigation = &mut self.pane_navigation;
         navigation.next_id = navigation.next_id.saturating_add(1);
         let id = navigation.next_id;
@@ -253,6 +274,7 @@ impl ClientShellState {
             cancelled: false,
             projection_sync: None,
             dropped_input: false,
+            spaces_visit,
         });
         let opened = self.focus_or_activate(
             choice.key.endpoint_id.clone(),
@@ -304,7 +326,7 @@ impl ClientShellState {
     }
 
     pub(crate) fn pane_jump_blocks_input(&self) -> bool {
-        self.pane_navigation.pending.is_some()
+        self.pane_navigation.pending.is_some() || self.spaces_focus.is_some()
     }
 
     pub(super) fn pane_jump_input_dropped(&mut self, outcome: &mut ClientShellInput) {
@@ -398,6 +420,7 @@ impl ClientShellState {
             return false;
         };
         jump.phase = phase();
+        jump.spaces_visit = None;
         jump.cancelled = false;
         jump.projection_sync = None;
         jump.deadline = Instant::now() + ENDPOINT_COMMAND_TIMEOUT;
@@ -858,12 +881,13 @@ impl ClientShellState {
     ) -> bool {
         let input_available =
             input_generation.is_some() && input_generation == self.active_snapshot_generation;
+        let spaces_timed_out = self.expire_spaces_focus(now);
         let presented_changed = std::mem::take(&mut self.pane_navigation.presented_dirty);
         if self.pane_navigation.pending.is_none()
             && !presented_changed
             && input_available == self.pane_navigation.input_available
         {
-            return std::mem::take(&mut self.pane_navigation.status_dirty);
+            return std::mem::take(&mut self.pane_navigation.status_dirty) || spaces_timed_out;
         }
         let status_phase = |state: &Self| {
             state
@@ -877,7 +901,7 @@ impl ClientShellState {
         let presented = self.pane_navigation.presented.is_some();
         let _ = self.settle_pane_jump(input_available, presented);
         let dirty = std::mem::take(&mut self.pane_navigation.status_dirty);
-        expired || before != status_phase(self) || dirty
+        expired || before != status_phase(self) || dirty || spaces_timed_out
     }
 
     fn finish_ready_jump(&mut self, actual: &PaneKey) {
@@ -886,17 +910,30 @@ impl ClientShellState {
             .pending
             .take()
             .expect("ready pane jump");
+        if matches!(jump.phase, JumpPhase::Recovering)
+            && jump.spaces_visit == Some(self.spaces_visit)
+            && self.mobile_layout_active()
+            && self.overlay.is_none()
+            && self.mode == ClientShellMode::Terminal
+        {
+            self.mode = ClientShellMode::Navigate;
+            self.mobile_menu = ClientMobileMenu::Spaces;
+        }
         if !matches!(jump.phase, JumpPhase::ReplacementAccepted(_))
             && jump
                 .origin
                 .as_ref()
                 .is_none_or(|origin| origin.endpoint_id != actual.endpoint_id)
         {
-            self.pane_navigation.selection_to_store = Some(actual.endpoint_id.clone());
+            self.remember_navigation_selection(actual.endpoint_id.clone());
         }
     }
 
-    pub(crate) fn take_pane_jump_selection(&mut self) -> Option<ClientEndpointId> {
+    pub(super) fn remember_navigation_selection(&mut self, endpoint_id: ClientEndpointId) {
+        self.pane_navigation.selection_to_store = Some(endpoint_id);
+    }
+
+    pub(crate) fn take_navigation_selection(&mut self) -> Option<ClientEndpointId> {
         self.pane_navigation.selection_to_store.take()
     }
 

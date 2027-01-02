@@ -610,6 +610,7 @@ impl ClientState {
         let frame_output::ComposedFrame {
             frame: mut frame_data,
             graphics,
+            mobile_hits_epoch,
         } = frame_data.into();
         // With capture enabled, host OSC 8 can intercept Ctrl-click before plugins.
         // Keep semantic links internally and restore native links when capture is off.
@@ -637,8 +638,9 @@ impl ClientState {
         }
         self.blit_encoder.commit(frame_data, encoded);
         self.repaint_pending = false;
-        if record_shell {
-            if let Some(shell) = self.shell.as_mut() {
+        if let Some(shell) = self.shell.as_mut() {
+            shell.record_mobile_presentation(mobile_hits_epoch);
+            if record_shell {
                 shell.record_pane_presentation();
             }
         }

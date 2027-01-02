@@ -17,6 +17,15 @@ pub(super) struct PendingWorkspaceHighlight {
 }
 
 impl WorkspaceNavigationTarget {
+    pub(super) fn from_pane(choice: &PaneChoice) -> Self {
+        Self {
+            endpoint_id: choice.key.endpoint_id.clone(),
+            workspace_id: choice.workspace_id.clone(),
+            boot_id: choice.key.boot_id.clone(),
+            generation: choice.generation,
+        }
+    }
+
     pub(super) fn for_snapshot(
         endpoint_id: &ClientEndpointId,
         snapshot: &ClientShellSnapshot,
@@ -64,6 +73,20 @@ impl WorkspaceNavigationTarget {
 
     pub(super) fn matches(&self, endpoint_id: &ClientEndpointId, workspace_id: &str) -> bool {
         &self.endpoint_id == endpoint_id && self.workspace_id == workspace_id
+    }
+
+    pub(super) fn focus_target(
+        &self,
+        tab_id: Option<&str>,
+        visit: u64,
+    ) -> ClientEndpointFocusTarget {
+        ClientEndpointFocusTarget::ContainerAtConnection {
+            workspace_id: self.workspace_id.clone(),
+            tab_id: tab_id.map(str::to_owned),
+            boot_id: self.boot_id.clone(),
+            generation: self.generation,
+            visit,
+        }
     }
 }
 

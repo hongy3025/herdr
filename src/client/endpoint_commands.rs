@@ -11,6 +11,7 @@ use super::shell::ClientShellEndpointError;
 
 pub(super) const ENDPOINT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const PANE_JUMP_REQUEST_PREFIX: &str = "client-shell-pane-jump:";
+pub(super) const CONTAINER_FOCUS_REQUEST_PREFIX: &str = "client-shell-container-focus:";
 const MAX_RETIRED_REQUESTS_PER_ENDPOINT: usize = 128;
 
 struct QueuedCommand {
@@ -94,14 +95,14 @@ impl EndpointCommands {
         endpoint_id: &ClientEndpointId,
         endpoints: &mut EndpointRegistry,
     ) -> Vec<String> {
-        self.send_next_with_pane_jump(endpoint_id, endpoints, |_| false)
+        self.send_next_checked(endpoint_id, endpoints, |_, _| false)
     }
 
-    pub(super) fn send_next_with_pane_jump(
+    pub(super) fn send_next_checked(
         &mut self,
         endpoint_id: &ClientEndpointId,
         endpoints: &mut EndpointRegistry,
-        accepts_pane_jump: impl Fn(&str) -> bool,
+        accepts_focus_request: impl Fn(&str, u64) -> bool,
     ) -> Vec<String> {
         let lane = self.lanes.entry(endpoint_id.clone()).or_default();
         let mut cancelled = Vec::new();
@@ -111,8 +112,9 @@ impl EndpointCommands {
         while let Some(queued) = lane.queued.pop_front() {
             let request_id = queued.request.id.clone();
             if !endpoints.accepts(endpoint_id, queued.generation)
-                || (request_id.starts_with(PANE_JUMP_REQUEST_PREFIX)
-                    && !accepts_pane_jump(&request_id))
+                || ((request_id.starts_with(PANE_JUMP_REQUEST_PREFIX)
+                    || request_id.starts_with(CONTAINER_FOCUS_REQUEST_PREFIX))
+                    && !accepts_focus_request(&request_id, queued.generation))
             {
                 cancelled.push(request_id);
                 continue;

@@ -63,13 +63,17 @@ Choose a machine or one of its workspaces in the sidebar. The selected machine r
 
 Click the arrow beside any machine to collapse or expand its workspace list without switching away from your current workspace. This also works while that machine is reconnecting.
 
-In a narrow terminal, use **Tabs**, **Spaces**, **Agents**, and **Machines** in the top row to open separate lists. **Tabs** shows the current workspace's tabs; **Spaces** shows workspaces across machines. The **⋯** button opens settings and other session actions. Press Esc or click the active button again to close its list.
+In a narrow terminal, use **Spaces**, **Agents**, **Machines**, **⋯**, and **Tabs** in the top row. **Spaces** lists workspaces across machines; the far-right **Tabs** opens the current workspace's tabs. **⋯** opens settings and other session actions. Press Esc or tap the active button again to close its list.
 
 Tap a button label or directly below it in the status row. The status row starts with the active machine, for example `@local`. **Tabs**, **Agents**, and **Spaces** use three-row cards with agent information; **Spaces** groups workspaces under each machine's name. **Machines**, the overflow menu, and the pane and tab actions below the tab list use two rows. The whole card is clickable. Cards appear in two columns, or one column below 24 terminal columns.
 
 In **Tabs**, scroll past the tab cards for actions on the current pane and tab, such as splitting a pane or renaming a tab. Focus a different pane or select a different tab before reopening **Tabs** to act on it.
 
-When a workspace has multiple panes, **Tabs → Panes** lists all of them, including shells. **Spaces → Info** shows the full workspace name, branch, and machine without switching. On a wide terminal, **+N** in a workspace's status strip opens its pane list.
+Inside **Spaces**, tap **Tabs** in the top-right corner to expand or collapse every workspace's tabs and panes, including ordinary shells. The client remembers this choice for the current session. Expanded workspace and tab cards span the list; only panes in the same tab can share a row at 24 columns or wider. Tap a tab or pane to jump to it. Cached entries on disconnected machines are read-only.
+
+To see a workspace's full name, branch, and machine without switching, tap **Spaces** in the top bar first. Start a rightward swipe inside the workspace card, release, then tap **Info**. Use **Back** at the bottom or press `Esc` to return to the same spot. If your terminal doesn't send drag and release events, open Goto with `prefix+g`, select a workspace, then press `v`.
+
+For workspaces with multiple panes, the far-right **Tabs → Panes** also lists ordinary shells. On a wide terminal, **+N** in a workspace's status strip opens its pane list.
 
 **Agents → Attention** lists agents waiting for input first, followed by completions you have not seen. It counts only online machines and does not change your Agents view. On a wide terminal, the **!N** badge opens the same scope in Goto. After opening a pane, use **⋯ → Back** to return to the last pane you could type into, even on another machine. While a new jump is in progress, Herdr does not send or replay input intended for that pane.
 

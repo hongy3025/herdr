@@ -2819,7 +2819,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
     state.set_snapshot(Box::new(local));
     state.mode = ClientShellMode::Navigate;
     state.mobile_menu = ClientMobileMenu::Spaces;
-    let frame = state.compose(44, 30).expect("mobile switcher");
+    let frame = presented_mobile(&mut state, 44, 30);
     let rows = frame_rows(&frame);
     let local_heading = rows
         .iter()
@@ -2843,10 +2843,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         .find_map(|(rect, target)| {
             matches!(
                 target,
-                ClientMobileTarget::Workspace {
-                    endpoint_id: target_endpoint,
-                    workspace_id,
-                } if target_endpoint == &endpoint_id && workspace_id == "ws_1"
+                ClientMobileTarget::Workspace(target) if target.matches(&endpoint_id, "ws_1")
             )
             .then_some(*rect)
         })
@@ -2863,7 +2860,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         outcome.actions.as_slice(),
         [ClientShellAction::ActivateEndpoint {
             endpoint_id: activated,
-            target: Some(ClientEndpointFocusTarget::Workspace(workspace_id)),
+            target: Some(ClientEndpointFocusTarget::ContainerAtConnection { workspace_id, tab_id: None, .. }),
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
 }
@@ -2931,7 +2928,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
 
     state.overlay = None;
     state.mode = ClientShellMode::Navigate;
-    let frame = state.compose(44, 30).expect("offline mobile switcher");
+    let frame = presented_mobile(&mut state, 44, 30);
     let mobile_target = state
         .hits
         .mobile_targets
@@ -2939,10 +2936,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
         .find_map(|(rect, target)| {
             matches!(
                 target,
-                ClientMobileTarget::Workspace {
-                    endpoint_id: target_endpoint,
-                    workspace_id,
-                } if target_endpoint == &endpoint_id && workspace_id == "ws_1"
+                ClientMobileTarget::Workspace(target) if target.matches(&endpoint_id, "ws_1")
             )
             .then_some(*rect)
         })

@@ -5,7 +5,7 @@ use crate::api::schema::{
     SuccessResponse,
 };
 use crate::client::{
-    begin_endpoint_activation, cancel_unissued_pane_focus, complete_endpoint_activation_with,
+    begin_endpoint_activation, cancel_unissued_endpoint_focus, complete_endpoint_activation_with,
     finish_client_shell_input, install_client_shell_snapshot, ClientLoopEvent, ClientState,
 };
 use crate::client::{
@@ -386,6 +386,12 @@ impl Runtime {
             &request.id,
             &reply(&request.id, result),
             &mut self.endpoints,
+            |endpoint, target| {
+                self.client
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.focus_target_is_current(endpoint, target))
+            },
         );
         self.advance_activation(progress);
     }
@@ -849,12 +855,82 @@ fn scoped_jump_cross_machine_releases_the_source_and_fences_the_first_target_fra
 }
 
 #[test]
+fn spaces_rejected_inline_pane_returns_to_the_directory_after_rollback() {
+    let mut runtime = Runtime::new();
+    runtime.client.reported_size = (44, 20);
+    assert!(runtime.present(1, "a", &mut Vec::new()));
+    let (remote, remote_wire) = runtime.add_remote();
+    runtime.input(b"\x02w");
+    runtime.shell().spaces_expanded = true;
+    runtime.jump_on(&remote, "b");
+    let mut updated = runtime.shell().endpoints[1].snapshot.clone().unwrap();
+    updated.revision += 1;
+    updated.panes.retain(|pane| pane.pane_id != "b");
+    runtime
+        .shell()
+        .set_endpoint_snapshot_for_generation(&remote, 7, updated);
+    cancel_unissued_endpoint_focus(
+        &mut runtime.client,
+        &mut runtime.endpoints,
+        &mut runtime.activation,
+    );
+    assert!(remote_wire.0.lock().unwrap().is_empty());
+
+    let local = ClientEndpointId::Local;
+    let restored = runtime
+        .wire
+        .last_request(|method| surface_set(method, true));
+    runtime.activation_reply(&local, 1, "boot", restored, surface_set_result(true, 2));
+    runtime.project_activation(&local, 1, "boot", 2, "a");
+    let synced = runtime
+        .wire
+        .last_request(|method| surface_set(method, true));
+    runtime.activation_reply(&local, 1, "boot", synced, surface_set_result(true, 3));
+    runtime.project_activation(&local, 1, "boot", 3, "a");
+    runtime.activate_effects_ready(&runtime.wire.clone(), &local, 1);
+    assert_eq!(runtime.shell().mode, ClientShellMode::Navigate);
+    assert!(runtime.shell().spaces_expanded);
+    assert!(!runtime.shell().pane_jump_blocks_input());
+}
+
+#[test]
+fn spaces_bound_tab_is_retained_while_input_is_frozen() {
+    let mut runtime = Runtime::new();
+    runtime.client.reported_size = (44, 20);
+    assert!(runtime.present(1, "a", &mut Vec::new()));
+    let (remote, wire) = runtime.add_remote();
+    runtime.endpoints.set_surface_active(&remote, true);
+    assert!(runtime.endpoints.set_active(&remote));
+    assert!(runtime.shell().activate_endpoint_projection(&remote));
+    runtime.endpoints.freeze_input();
+    let project = runtime.shell().snapshot.clone().unwrap();
+    let scope = runtime
+        .shell()
+        .navigation_target(&remote, &project.workspaces[0].workspace_id)
+        .unwrap();
+    let mut outcome = ClientShellInput::default();
+    assert!(runtime.shell().focus_spaces_container(
+        &scope,
+        Some(&project.tabs[0].tab_id),
+        &mut outcome
+    ));
+    runtime.finish(outcome);
+    assert!(wire.0.lock().unwrap().is_empty());
+    runtime.endpoints.unfreeze_input();
+    runtime.finish(ClientShellInput::default());
+    let command = wire.last_request(|method| matches!(method, Method::TabFocus(_)));
+    assert!(
+        matches!(command.method, Method::TabFocus(tab) if tab.tab_id == project.tabs[0].tab_id)
+    );
+}
+
+#[test]
 fn scoped_jump_cancel_before_cross_machine_focus_restores_the_original_pane() {
     let mut runtime = Runtime::new();
     let (remote, remote_wire) = runtime.add_remote();
     runtime.jump_on(&remote, "b");
     runtime.input(b"\x1b");
-    cancel_unissued_pane_focus(
+    cancel_unissued_endpoint_focus(
         &mut runtime.client,
         &mut runtime.endpoints,
         &mut runtime.activation,
@@ -1124,36 +1200,50 @@ fn scoped_jump_shifted_release_unblocks_a_fresh_press() {
 }
 
 #[test]
-fn mobile_info_scope_does_not_accept_hidden_workspace_keys() {
+fn mobile_workspace_details_do_not_forward_workspace_keys() {
     let mut runtime = Runtime::new();
     runtime.client.reported_size = (44, 20);
     assert!(runtime.present(1, "a", &mut Vec::new()));
-    let spaces = ClientMobileMenu::ALL
-        .into_iter()
-        .zip(runtime.shell().hits.mobile_buttons)
-        .find_map(|(menu, rect)| (menu == ClientMobileMenu::Spaces).then_some(rect))
-        .unwrap();
-    let click = |rect: Rect| format!("\x1b[<0;{};{}M", rect.x + 1, rect.y + 1);
-    runtime.input(click(spaces).as_bytes());
+    let spaces = runtime.shell().hits.mobile_buttons[ClientMobileMenu::Spaces.button_index()];
+    let mouse = |button: u8, x: u16, y: u16, suffix: char| {
+        format!("\x1b[<{button};{};{}{suffix}", x + 1, y + 1)
+    };
+    runtime.input(mouse(0, spaces.x, spaces.y, 'M').as_bytes());
     assert!(runtime.paint(&mut Vec::new()));
-    let info = runtime
+    runtime.input(mouse(0, spaces.x, spaces.y, 'm').as_bytes());
+    let card = runtime
         .shell()
         .hits
         .mobile_targets
         .iter()
         .find_map(|(rect, target)| {
-            matches!(
-                target,
-                ClientMobileTarget::Scope(crate::client::shell::mobile::MobileScope::Info)
-            )
-            .then_some(*rect)
+            matches!(target, ClientMobileTarget::Workspace(_)).then_some(*rect)
         })
         .unwrap();
-    runtime.input(click(info).as_bytes());
+    runtime.input(mouse(0, card.x, card.y, 'M').as_bytes());
+    runtime.input(mouse(32, card.x + 4, card.y, 'M').as_bytes());
+    runtime.input(mouse(0, card.x + 4, card.y, 'm').as_bytes());
     assert!(runtime.paint(&mut Vec::new()));
+    assert!(runtime
+        .shell()
+        .hits
+        .mobile_targets
+        .iter()
+        .any(|(rect, target)| {
+            rect.x == card.x
+                && rect.y == card.y
+                && matches!(target, ClientMobileTarget::WorkspaceInfo(_))
+        }));
+    runtime.input(mouse(0, card.x, card.y, 'M').as_bytes());
+    runtime.input(mouse(0, card.x, card.y, 'm').as_bytes());
+    assert!(runtime.paint(&mut Vec::new()));
+    assert!(runtime.shell().overlay.is_some());
     runtime.drain_wire();
     runtime.input(b"\r1\t");
     assert!(runtime.drain_wire().is_empty());
+    assert_eq!(runtime.shell().mode, ClientShellMode::Navigate);
+    runtime.input(b"\x1b");
+    assert!(runtime.shell().overlay.is_none());
     assert_eq!(runtime.shell().mode, ClientShellMode::Navigate);
     runtime.input(b"\x1b");
     assert_eq!(runtime.shell().mode, ClientShellMode::Terminal);
@@ -1208,7 +1298,7 @@ fn back_from_mobile_overflow_targets_a_qualified_pane_without_extra_confirmation
     runtime.snapshot(3, panes[1], &panes);
     assert!(runtime.present(3, panes[1], &mut Vec::new()));
 
-    let menu = runtime.shell().hits.mobile_buttons[4];
+    let menu = runtime.shell().hits.mobile_buttons[ClientMobileMenu::Menu.button_index()];
     runtime.input(format!("\x1b[<0;{};{}M", menu.x + 1, menu.y + 1).as_bytes());
     runtime.shell().compose(44, 20).unwrap();
     let back = runtime

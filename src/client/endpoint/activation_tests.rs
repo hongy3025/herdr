@@ -34,7 +34,11 @@ impl super::super::EndpointTransport for FakeTransport {
 
 fn negotiation() -> super::super::EndpointNegotiation {
     super::super::EndpointNegotiation::new(
-        vec!["client_shell.surface.set".into()],
+        vec![
+            "client_shell.surface.set".into(),
+            "tab.focus".into(),
+            "workspace.focus".into(),
+        ],
         vec![
             crate::protocol::endpoint::SURFACE_INTEREST_CAPABILITY.into(),
             crate::protocol::endpoint::PRESENTATION_EFFECTS_FENCE_CAPABILITY.into(),
@@ -523,9 +527,134 @@ fn stale_response_boot_is_not_consumed() {
             "client-shell-surface:3:on",
             &surface_success("client-shell-surface:3:on", true, 2),
             &mut endpoints,
+            |_, _| true,
         ),
         SurfaceActivationProgress::Stale
     );
+}
+
+#[test]
+fn spaces_tab_focus_revalidates_the_destination_after_source_release() {
+    use crate::api::schema::{AgentStatus, Method, Request};
+    use crate::client::shell::ClientEndpointFocusTarget;
+    use crate::client::shell_runtime::{
+        select_endpoint_before_activation, selected_endpoint_needing_surface,
+    };
+    use crate::protocol::{ClientMessage, ClientShellTab, ClientShellWorkspace};
+
+    for change in ["none", "boot", "generation", "tab", "method", "offline"] {
+        let (mut shell, mut endpoints, _, remote_sent) = shell_and_registry();
+        let endpoint = endpoint();
+        let ClientEndpointId::Ssh(id) = &endpoint else {
+            unreachable!()
+        };
+        let mut catalog = super::super::EndpointCatalog::default();
+        catalog.ssh.push(super::super::SavedSshEndpoint {
+            id: id.clone(),
+            label: "Remote".into(),
+            target: "fixture".into(),
+            session: "main".into(),
+            enabled: true,
+        });
+        let mut projection = test_snapshot("remote-boot", 2);
+        projection.workspaces.push(ClientShellWorkspace {
+            workspace_id: "ws_1".into(),
+            active_tab_id: "tab_1".into(),
+            new_workspace_cwd: "/repo".into(),
+            number: 1,
+            label: "Build".into(),
+            custom_label: true,
+            branch: None,
+            git_ahead_behind: None,
+            tokens: Vec::new(),
+            worktree: None,
+            focused: false,
+            agent_status: AgentStatus::Idle,
+        });
+        projection.tabs.push(ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "deploy".into(),
+            custom_label: true,
+            zoomed: false,
+            focused: false,
+            agent_status: AgentStatus::Idle,
+        });
+        shell.set_endpoint_snapshot_for_generation(&endpoint, 7, Box::new(projection.clone()));
+        shell.set_endpoint_methods_for(&endpoint, Some(vec!["tab.focus".into()]));
+        let focus = ClientEndpointFocusTarget::ContainerAtConnection {
+            workspace_id: "ws_1".into(),
+            tab_id: Some("tab_1".into()),
+            boot_id: "remote-boot".into(),
+            generation: Some(7),
+            visit: 0,
+        };
+        assert!(select_endpoint_before_activation(&mut catalog, &endpoint, Some(&focus)).is_none());
+        let mut activation = PendingEndpointActivation::begin(
+            &shell,
+            &mut endpoints,
+            endpoint.clone(),
+            Some(focus),
+            resize(),
+            7,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(remote_sent.lock().unwrap().is_empty());
+        projection.revision += 1;
+        match change {
+            "boot" => projection.boot_id = "restarted".into(),
+            "tab" => projection.tabs.clear(),
+            "method" => {
+                shell.set_endpoint_methods_for(&endpoint, Some(vec!["workspace.focus".into()]))
+            }
+            "offline" => shell.set_endpoint_status(&endpoint, ClientEndpointStatus::Reconnecting),
+            _ => {}
+        }
+        let generation = if change == "generation" { 8 } else { 7 };
+        shell.set_endpoint_snapshot_for_generation(&endpoint, generation, Box::new(projection));
+        let release_id = "client-shell-surface:7:off";
+        let progress = activation.receive_response_for_boot(
+            &ClientEndpointId::Local,
+            1,
+            "local-boot",
+            release_id,
+            &surface_success(release_id, false, 1),
+            &mut endpoints,
+            |id, focus| shell.focus_target_is_current(id, focus),
+        );
+        let wire = remote_sent.lock().unwrap();
+        if change == "none" {
+            assert_eq!(progress, SurfaceActivationProgress::Pending);
+            assert!(wire.iter().any(|message| {
+                matches!(message, ClientMessage::ClientShellEndpointRequest { boot_id, request }
+                    if boot_id == "remote-boot" && serde_json::from_str::<Request>(request).is_ok_and(|request|
+                        matches!(request.method, Method::TabFocus(target) if target.tab_id == "tab_1")
+                    ))
+            }));
+        } else {
+            assert!(
+                matches!(progress, SurfaceActivationProgress::Rejected { .. }),
+                "{change}: {progress:?}"
+            );
+            assert!(wire.is_empty(), "{change}: {wire:?}");
+            // The later snapshot that makes the remote ready must not revive the
+            // failed tab click as a plain machine activation.
+            endpoints.set_surface_active(&ClientEndpointId::Local, true);
+            endpoints.unfreeze_input();
+            shell.set_endpoint_status(&endpoint, ClientEndpointStatus::Online);
+            shell.set_endpoint_snapshot_for_generation(
+                &endpoint,
+                generation,
+                Box::new(test_snapshot("remote-boot", 9)),
+            );
+            let mut client = crate::client::ClientState::test_new();
+            client.shell = Some(shell);
+            assert!(selected_endpoint_needing_surface(&client, &endpoints, &catalog).is_none());
+        }
+        assert_eq!(endpoints.active_id(), &ClientEndpointId::Local);
+    }
 }
 
 #[test]

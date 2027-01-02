@@ -50,6 +50,7 @@ pub(crate) fn render_client_overlay(
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     navigator_area: Rect,
+    mobile: bool,
     k: &LiveKeybindConfig,
     p: &Palette,
 ) -> Option<OverlayRender> {
@@ -76,9 +77,15 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
         ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
-        ClientShellOverlay::Navigator(v) => {
-            render_navigator_overlay(b, v, endpoints, active_endpoint_id, navigator_area, p)
-        }
+        ClientShellOverlay::Navigator(v) => render_navigator_overlay(
+            b,
+            v,
+            endpoints,
+            active_endpoint_id,
+            navigator_area,
+            mobile,
+            p,
+        ),
         ClientShellOverlay::Settings(v) => {
             settings_overlay::render_settings_overlay(b, v, s.integration_updates_available, p)
         }
@@ -824,11 +831,11 @@ pub(in crate::client::shell) fn render_navigator_overlay(
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     a: Rect,
+    mobile: bool,
     p: &Palette,
 ) -> Option<OverlayRender> {
     let width = a.width.saturating_sub(4).min(116);
     let height = a.height.saturating_sub(2).min(42);
-    let rows = navigator_rows(endpoints, active_endpoint_id, n);
     let compact = a.width < 36 || height < 9;
     let interactive = b.area.width >= 16 && b.area.height >= 6;
     let q = Rect::new(
@@ -839,10 +846,12 @@ pub(in crate::client::shell) fn render_navigator_overlay(
     )
     .intersection(a);
     if let Some(details) = &n.details {
+        let fixed_back = mobile && details.is_workspace();
         let mut rendered = render_navigation_details(
             b,
-            if compact { a } else { q },
+            if compact || fixed_back { a } else { q },
             interactive,
+            fixed_back,
             details,
             endpoints,
             p,
@@ -850,6 +859,7 @@ pub(in crate::client::shell) fn render_navigator_overlay(
         rendered.navigator_constrained = compact;
         return Some(rendered);
     }
+    let rows = navigator_rows(endpoints, active_endpoint_id, n);
     let selected = navigator_selected_index(&rows, n);
     let workspace =
         selected.and_then(|index| navigator_workspace_target(endpoints, &rows[index].target));

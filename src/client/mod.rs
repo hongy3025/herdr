@@ -785,14 +785,20 @@ async fn run_client_loop(
             }
         }
         if scheduled_activation.is_none() {
-            cancel_unissued_pane_focus(&mut state, &mut write_stream, &mut pending_activation);
+            cancel_unissued_endpoint_focus(&mut state, &mut write_stream, &mut pending_activation);
         }
         if let Some(endpoint_id) = state
             .shell
             .as_mut()
-            .and_then(shell::ClientShellState::take_pane_jump_selection)
+            .and_then(shell::ClientShellState::take_navigation_selection)
         {
-            if endpoint_catalog.select_endpoint(&endpoint_id) {
+            let already_selected = match &endpoint_id {
+                endpoint::ClientEndpointId::Local => endpoint_catalog.selected_profile.is_none(),
+                endpoint::ClientEndpointId::Ssh(id) => {
+                    endpoint_catalog.selected_profile.as_ref() == Some(id)
+                }
+            };
+            if !already_selected && endpoint_catalog.select_endpoint(&endpoint_id) {
                 if let Err(error) = endpoint_catalog.store_selection() {
                     warn!(%error, "failed to persist desired endpoint selection");
                 }
@@ -1425,19 +1431,18 @@ async fn run_client_loop(
                 target,
                 force,
             } => {
-                // A failed/cancelled scoped pane request must not become the reconnect
-                // destination. Remember its machine only when pane input really commits.
-                if target
-                    .as_ref()
-                    .and_then(shell::ClientEndpointFocusTarget::pane_jump_id)
-                    .is_none()
-                {
-                    if !endpoint_catalog.select_endpoint(&endpoint_id) {
-                        continue;
+                match select_endpoint_before_activation(
+                    &mut endpoint_catalog,
+                    &endpoint_id,
+                    target.as_ref(),
+                ) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        if let Err(error) = endpoint_catalog.store_selection() {
+                            warn!(%error, "failed to persist desired endpoint selection");
+                        }
                     }
-                    if let Err(error) = endpoint_catalog.store_selection() {
-                        warn!(%error, "failed to persist desired endpoint selection");
-                    }
+                    None => {}
                 }
                 begin_endpoint_activation(
                     &mut state,
@@ -1907,6 +1912,11 @@ async fn run_client_loop(
                                     &request_id,
                                     &data,
                                     &mut write_stream,
+                                    |endpoint, target| {
+                                        state.shell.as_ref().is_some_and(|shell| {
+                                            shell.focus_target_is_current(endpoint, target)
+                                        })
+                                    },
                                 )
                             });
                             match progress {
@@ -2237,37 +2247,18 @@ async fn run_client_loop(
                                 continue;
                             }
                         }
-                        let selected_endpoint = endpoint_catalog
-                            .selected_profile
-                            .as_ref()
-                            .map_or(endpoint::ClientEndpointId::Local, |profile_id| {
-                                endpoint::ClientEndpointId::Ssh(profile_id.clone())
-                            });
-                        let activation_ready = state.shell.as_ref().is_some_and(|shell| {
-                            shell.endpoint_has_snapshot(&selected_endpoint)
-                                && (!write_stream
-                                    .connection(write_stream.active_id())
-                                    .is_some_and(|connection| connection.surface_active)
-                                    || shell.endpoint_boot_id(write_stream.active_id()).is_some())
-                        });
-                        let needs_surface = write_stream
-                            .connection(&selected_endpoint)
-                            .is_some_and(|connection| !connection.surface_active);
-                        if activation_ready
-                            && needs_surface
-                            && pending_activation.is_none()
-                            && state.deferred_local_activation.is_none()
-                            && (write_stream.active_id() == &selected_endpoint
-                                || !state
-                                    .shell
-                                    .as_ref()
-                                    .is_some_and(|shell| shell.pane_jump_blocks_input()))
-                        {
-                            scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
-                                endpoint_id: selected_endpoint,
-                                target: None,
-                                force: false,
-                            });
+                        if pending_activation.is_none() {
+                            if let Some(selected_endpoint) = selected_endpoint_needing_surface(
+                                &state,
+                                &write_stream,
+                                &endpoint_catalog,
+                            ) {
+                                scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
+                                    endpoint_id: selected_endpoint,
+                                    target: None,
+                                    force: false,
+                                });
+                            }
                         }
                     }
                     ServerMessage::Welcome { .. } => {

@@ -353,6 +353,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 &state.endpoints,
                 &state.active_endpoint_id,
                 frame_rect,
+                false,
                 &state.config.keybinds,
                 &state.config.palette,
             ),

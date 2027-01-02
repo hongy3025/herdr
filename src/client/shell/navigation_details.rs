@@ -40,6 +40,12 @@ pub(super) struct NavigatorDetails {
     prior_overlay: Option<Box<ClientShellOverlay>>,
 }
 
+impl NavigatorDetails {
+    pub(super) fn is_workspace(&self) -> bool {
+        matches!(self.target, DetailTarget::Workspace(_))
+    }
+}
+
 pub(super) fn pane_suffix(pane_id: &str) -> &str {
     pane_id
         .grapheme_indices(true)
@@ -66,16 +72,6 @@ pub(super) fn scoped_row_identity(row: &ClientNavigatorRow, width: u16) -> (Stri
 }
 
 impl ClientShellState {
-    pub(super) fn open_workspace_info(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        workspace_id: &str,
-    ) {
-        if let Some(target) = self.navigation_target(endpoint_id, workspace_id) {
-            self.open_bound_workspace_info(target);
-        }
-    }
-
     pub(super) fn open_bound_workspace_info(&mut self, target: WorkspaceNavigationTarget) {
         let Some(endpoint) = self
             .endpoints
@@ -253,6 +249,7 @@ pub(super) fn render_navigation_details(
     buffer: &mut Buffer,
     area: Rect,
     interactive: bool,
+    mobile: bool,
     details: &NavigatorDetails,
     endpoints: &[ClientShellEndpoint],
     palette: &Palette,
@@ -270,23 +267,37 @@ pub(super) fn render_navigation_details(
         return rendered;
     }
     let is_pane = matches!(details.target, DetailTarget::Pane(..));
-    let close_label = if is_pane { "Cancel" } else { "Back" };
-    let close = Rect::new(
-        area.x,
-        area.y,
-        display_width(close_label).min(area.width),
-        1,
+    let mobile_back = mobile && !is_pane;
+    let (close, close_label, close_style, body) = if mobile_back {
+        let height = if area.height >= 4 { 2 } else { 1 };
+        (
+            Rect::new(area.x, area.bottom() - height, area.width, height),
+            if area.width >= 6 { "← Back" } else { "Back" },
+            control.add_modifier(Modifier::REVERSED),
+            Rect::new(area.x, area.y, area.width, area.height - height),
+        )
+    } else {
+        let label = if is_pane { "Cancel" } else { "Back" };
+        (
+            Rect::new(area.x, area.y, display_width(label).min(area.width), 1),
+            label,
+            control,
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+        )
+    };
+    buffer.set_style(close, close_style);
+    let label_x = close.x + close.width.saturating_sub(display_width(close_label)) / 2;
+    put_text(
+        buffer,
+        label_x,
+        close.y,
+        close.right() - label_x,
+        close_label,
+        close_style,
     );
-    put_text(buffer, close.x, close.y, close.width, close_label, control);
     rendered
         .navigator_controls
         .push((close, NavigatorControl::DismissDetails));
-    let body = Rect::new(
-        area.x,
-        area.y + 1,
-        area.width,
-        area.height.saturating_sub(1),
-    );
     let allow_open = is_pane && interactive && !body.is_empty() && !details.rejected;
     let header = if is_pane {
         "Pane identity"
@@ -294,7 +305,7 @@ pub(super) fn render_navigation_details(
         "Workspace info"
     };
     let header_width = display_width(header);
-    if area.width >= close.width + header_width + 2 + u16::from(allow_open) * 5 {
+    if !mobile_back && area.width >= close.width + header_width + 2 + u16::from(allow_open) * 5 {
         put_text(
             buffer,
             close.right() + 2,

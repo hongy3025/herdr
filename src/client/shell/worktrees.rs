@@ -528,6 +528,7 @@ impl ClientShellState {
             (
                 PendingEndpointKind::Generic
                 | PendingEndpointKind::PaneJump
+                | PendingEndpointKind::ContainerFocus
                 | PendingEndpointKind::ProductAnnouncementDismiss { .. }
                 | PendingEndpointKind::ReleaseNotesDismiss
                 | PendingEndpointKind::PopupCommand

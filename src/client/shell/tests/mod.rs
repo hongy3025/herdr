@@ -142,6 +142,16 @@ fn frame_rows(frame: &FrameData) -> Vec<String> {
         .collect()
 }
 
+fn presented_mobile(
+    state: &mut ClientShellState,
+    cols: u16,
+    rows: u16,
+) -> crate::client::frame_output::ComposedFrame {
+    let frame = state.compose(cols, rows).expect("mobile frame");
+    state.record_mobile_presentation(frame.mobile_hits_epoch);
+    frame
+}
+
 /// Absolute cell position of `needle` inside `area`, for style assertions.
 fn cell_symbol_position(frame: &FrameData, area: Rect, needle: &str) -> (u16, u16) {
     let rows = frame_rows(frame);

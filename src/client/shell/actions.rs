@@ -151,6 +151,7 @@ impl ClientShellState {
                 if action == crate::input::KeybindAction::WorkspacePicker {
                     self.pending_workspace_highlight = None;
                     self.mobile_menu = ClientMobileMenu::Spaces;
+                    self.leave_spaces_visit();
                     self.mobile_navigation = Default::default();
                     self.mobile_switcher_scroll = 0;
                     self.reveal_mobile_workspace = true;
@@ -414,6 +415,11 @@ impl ClientShellState {
                 "{}{request_id}",
                 crate::client::endpoint_commands::PANE_JUMP_REQUEST_PREFIX
             )
+        } else if matches!(&kind, PendingEndpointKind::ContainerFocus) {
+            format!(
+                "{}{request_id}",
+                crate::client::endpoint_commands::CONTAINER_FOCUS_REQUEST_PREFIX
+            )
         } else {
             format!("client-shell:{request_id}")
         };
@@ -470,38 +476,50 @@ impl ClientShellState {
     pub(crate) fn focus_endpoint_target(
         &mut self,
         target: ClientEndpointFocusTarget,
-    ) -> Vec<ClientShellAction> {
-        if !self.pane_focus_target_is_current(&self.active_endpoint_id, &target) {
-            return Vec::new();
-        }
-        let jump_id = target.pane_jump_id();
-        let method = match target {
-            ClientEndpointFocusTarget::Workspace(workspace_id) => {
-                crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
-                    workspace_id,
-                })
-            }
-            ClientEndpointFocusTarget::Tab(tab_id) => {
-                crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
-            }
-            ClientEndpointFocusTarget::Pane(pane_id)
-            | ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. } => {
-                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
-            }
-        };
+    ) -> ClientShellInput {
         let mut outcome = ClientShellInput::default();
-        if let Some(jump_id) = jump_id {
-            if !self.push_endpoint_method_with_kind(
-                method,
-                PendingEndpointKind::PaneJump,
-                &mut outcome,
-            ) {
-                self.finish_pane_jump_activation(jump_id, false);
-            }
-        } else {
-            self.push_endpoint_method(method, &mut outcome);
+        if self.focus_target_is_current(&self.active_endpoint_id, &target) {
+            self.queue_endpoint_focus(target, &mut outcome);
         }
-        outcome.actions
+        outcome
+    }
+
+    pub(super) fn queue_endpoint_focus(
+        &mut self,
+        target: ClientEndpointFocusTarget,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        let jump_id = target.pane_jump_id();
+        let method = target.method();
+        let container = target.spaces_visit().is_some();
+        let kind = if jump_id.is_some() {
+            PendingEndpointKind::PaneJump
+        } else if container {
+            PendingEndpointKind::ContainerFocus
+        } else {
+            PendingEndpointKind::Generic
+        };
+        let queued = self.push_endpoint_method_with_kind(method, kind, outcome);
+        if queued && container {
+            if let Some(ClientShellAction::Endpoint { request, .. }) = outcome.actions.last() {
+                self.await_spaces_focus(target, request.id.clone(), outcome);
+            }
+        }
+        if let Some(jump_id) = jump_id.filter(|_| !queued) {
+            self.finish_pane_jump_activation(jump_id, false);
+        }
+        queued
+    }
+
+    pub(crate) fn accepts_queued_focus_request(&self, request_id: &str, generation: u64) -> bool {
+        if request_id.starts_with(crate::client::endpoint_commands::PANE_JUMP_REQUEST_PREFIX) {
+            return self.accepts_pane_jump_command(request_id);
+        }
+        self.spaces_focus.as_ref().is_some_and(|pending| {
+            pending.request_id.as_deref() == Some(request_id)
+                && pending.target.matches_generation(generation)
+                && self.focus_target_is_current(&self.active_endpoint_id, &pending.target)
+        })
     }
 
     pub(crate) fn cancel_endpoint_request(&mut self, request_id: &str) -> bool {
@@ -605,6 +623,12 @@ impl ClientShellState {
         }
         match pending.kind {
             PendingEndpointKind::Generic => {}
+            PendingEndpointKind::ContainerFocus => {
+                return (
+                    self.acknowledge_spaces_focus(request_id, result.as_ref().ok()),
+                    Vec::new(),
+                );
+            }
             PendingEndpointKind::PaneJump => unreachable!("handled above"),
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
             PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {

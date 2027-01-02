@@ -63,8 +63,8 @@ fn workspace_rect(state: &ClientShellState, endpoint: &ClientEndpointId, workspa
         .map(|hit| hit.rect)
         .or_else(|| {
             state.hits.mobile_targets.iter().find_map(|(rect, target)| {
-                matches!(target, ClientMobileTarget::Workspace { endpoint_id, workspace_id }
-                if endpoint_id == endpoint && workspace_id == workspace)
+                matches!(target, ClientMobileTarget::Workspace(target)
+                if target.matches(endpoint, workspace))
                 .then_some(*rect)
             })
         })

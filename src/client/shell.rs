@@ -35,6 +35,8 @@ mod preferences;
 mod render;
 mod scroll;
 mod settings;
+mod spaces_focus;
+mod spaces_pointer;
 mod state;
 mod surface_patch;
 mod text_editor;

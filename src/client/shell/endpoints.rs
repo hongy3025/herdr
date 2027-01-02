@@ -36,6 +36,13 @@ pub(crate) enum ClientEndpointFocusTarget {
     Workspace(String),
     Tab(String),
     Pane(String),
+    ContainerAtConnection {
+        workspace_id: String,
+        tab_id: Option<String>,
+        boot_id: String,
+        generation: Option<u64>,
+        visit: u64,
+    },
     PaneAtBoot {
         pane_id: String,
         boot_id: String,
@@ -45,6 +52,28 @@ pub(crate) enum ClientEndpointFocusTarget {
 }
 
 impl ClientEndpointFocusTarget {
+    pub(crate) fn defer_endpoint_selection(&self) -> bool {
+        self.pane_jump_id().is_some() || self.spaces_visit().is_some()
+    }
+
+    pub(crate) fn spaces_visit(&self) -> Option<u64> {
+        match self {
+            Self::ContainerAtConnection { visit, .. } => Some(*visit),
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches_container_focus(
+        &self,
+        snapshot: &ClientShellSnapshot,
+        generation: Option<u64>,
+    ) -> bool {
+        matches!(self, Self::ContainerAtConnection { workspace_id, tab_id, generation: expected, .. }
+            if generation == *expected && self.matches_boot(&snapshot.boot_id)
+                && snapshot.focused_workspace_id.as_ref() == Some(workspace_id)
+                && tab_id.as_ref().is_none_or(|id| snapshot.focused_tab_id.as_ref() == Some(id)))
+    }
+
     pub(crate) fn pane_jump_id(&self) -> Option<u64> {
         match self {
             Self::PaneAtBoot { jump_id, .. } => *jump_id,
@@ -53,7 +82,86 @@ impl ClientEndpointFocusTarget {
     }
 
     pub(crate) fn matches_boot(&self, boot: &str) -> bool {
-        !matches!(self, Self::PaneAtBoot { boot_id, .. } if boot_id != boot)
+        match self {
+            Self::PaneAtBoot { boot_id, .. } | Self::ContainerAtConnection { boot_id, .. } => {
+                boot_id == boot
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn matches_generation(&self, generation: u64) -> bool {
+        !matches!(self, Self::ContainerAtConnection { generation: Some(expected), .. } if *expected != generation)
+    }
+
+    pub(crate) fn container_method_name(&self) -> Option<&'static str> {
+        match self {
+            Self::ContainerAtConnection {
+                tab_id: Some(_), ..
+            } => Some("tab.focus"),
+            Self::ContainerAtConnection { tab_id: None, .. } => Some("workspace.focus"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn method(&self) -> crate::api::schema::Method {
+        use crate::api::schema::{Method, PaneTarget, TabTarget, WorkspaceTarget};
+        match self {
+            Self::Workspace(workspace_id)
+            | Self::ContainerAtConnection {
+                workspace_id,
+                tab_id: None,
+                ..
+            } => Method::WorkspaceFocus(WorkspaceTarget {
+                workspace_id: workspace_id.clone(),
+            }),
+            Self::Tab(tab_id)
+            | Self::ContainerAtConnection {
+                tab_id: Some(tab_id),
+                ..
+            } => Method::TabFocus(TabTarget {
+                tab_id: tab_id.clone(),
+            }),
+            Self::Pane(pane_id) | Self::PaneAtBoot { pane_id, .. } => {
+                Method::PaneFocus(PaneTarget {
+                    pane_id: pane_id.clone(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn matches_result(&self, result: &crate::api::schema::ResponseResult) -> bool {
+        use crate::api::schema::ResponseResult;
+        match (self, result) {
+            (
+                Self::Workspace(expected)
+                | Self::ContainerAtConnection {
+                    workspace_id: expected,
+                    tab_id: None,
+                    ..
+                },
+                ResponseResult::WorkspaceInfo { workspace },
+            ) => workspace.focused && &workspace.workspace_id == expected,
+            (Self::Tab(expected), ResponseResult::TabInfo { tab }) => {
+                tab.focused && &tab.tab_id == expected
+            }
+            (
+                Self::ContainerAtConnection {
+                    workspace_id,
+                    tab_id: Some(expected),
+                    ..
+                },
+                ResponseResult::TabInfo { tab },
+            ) => tab.focused && &tab.tab_id == expected && &tab.workspace_id == workspace_id,
+            (
+                Self::Pane(expected)
+                | Self::PaneAtBoot {
+                    pane_id: expected, ..
+                },
+                ResponseResult::PaneInfo { pane },
+            ) => pane.focused && &pane.pane_id == expected,
+            _ => false,
+        }
     }
 }
 

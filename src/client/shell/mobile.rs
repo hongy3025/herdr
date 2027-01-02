@@ -11,7 +11,7 @@ use ratatui::{
 use super::render::{display_width, put_segment, put_text};
 use super::*;
 use crate::api::schema::AgentStatus;
-use crate::protocol::ClientShellAgent;
+use crate::protocol::{ClientShellAgent, ClientShellPane};
 
 const ACTION_HEIGHT: u16 = 2;
 const DETAIL_HEIGHT: u16 = 3;
@@ -23,7 +23,6 @@ pub(super) enum MobileScope {
     Directory,
     Attention,
     Panes(WorkspaceNavigationTarget),
-    Info,
 }
 
 #[derive(Default)]
@@ -41,7 +40,9 @@ struct MobileViewport {
 
 struct MobileScrollAnchor {
     target: ClientMobileTarget,
-    rows_above: usize,
+    lines_above: u16,
+    previous_workspace: Option<WorkspaceNavigationTarget>,
+    next_workspace: Option<WorkspaceNavigationTarget>,
 }
 
 impl MobileNavigation {
@@ -86,6 +87,7 @@ struct MobileCardGroup<'a> {
     heading: Option<MobileHeading<'a>>,
     cards: Vec<MobileCard>,
     card_height: u16,
+    full_width: bool,
 }
 
 impl MobileCardGroup<'_> {
@@ -94,11 +96,25 @@ impl MobileCardGroup<'_> {
             heading: None,
             cards,
             card_height,
+            full_width: false,
+        }
+    }
+
+    fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    fn columns(&self, columns: usize) -> usize {
+        if self.full_width {
+            1
+        } else {
+            columns
         }
     }
 
     fn card_rows(&self, columns: usize) -> usize {
-        self.cards.len().div_ceil(columns)
+        self.cards.len().div_ceil(self.columns(columns))
     }
 
     fn rows(&self, columns: usize) -> usize {
@@ -162,7 +178,7 @@ fn card_label_lines(
 pub(super) fn render_mobile_header(
     buffer: &mut Buffer,
     area: Rect,
-    snapshot: &ClientShellSnapshot,
+    snapshot: Option<&ClientShellSnapshot>,
     config: &ClientShellConfig,
     active_menu: Option<ClientMobileMenu>,
     machine_name: &str,
@@ -174,11 +190,20 @@ pub(super) fn render_mobile_header(
     }
     let palette = &config.palette;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
-    let labels = match area.width {
-        29.. => ["Tabs", "Spaces", "Agents", "Machines", "⋯"],
-        17..=28 => ["Tabs", "Sp", "Ag", "Mach", "⋯"],
-        _ => ["T", "S", "A", "M", "⋯"],
-    };
+    let labels = ClientMobileMenu::ALL.map(|menu| {
+        let (full, short, initial) = match menu {
+            ClientMobileMenu::Spaces => ("Spaces", "Sp", "S"),
+            ClientMobileMenu::Agents => ("Agents", "Ag", "A"),
+            ClientMobileMenu::Machines => ("Machines", "Mach", "M"),
+            ClientMobileMenu::Menu => ("⋯", "⋯", "⋯"),
+            ClientMobileMenu::Tabs => ("Tabs", "Tabs", "T"),
+        };
+        match area.width {
+            29.. => full,
+            17..=28 => short,
+            _ => initial,
+        }
+    });
     let count = area.width.min(ClientMobileMenu::ALL.len() as u16);
     let separators = area.width >= 9;
     let label_widths = labels.map(display_width);
@@ -204,12 +229,14 @@ pub(super) fn render_mobile_header(
         let active = active_menu == Some(menu);
         let attention = menu == ClientMobileMenu::Agents && pending > 0
             || menu == ClientMobileMenu::Menu
-                && super::global_menu::global_menu_attention(snapshot);
+                && snapshot.is_some_and(super::global_menu::global_menu_attention);
         let style = if active {
             Style::default()
                 .fg(palette.accent)
                 .bg(palette.active_row_bg)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else if menu == ClientMobileMenu::Tabs {
+            Style::default().fg(palette.overlay1).bg(palette.surface0)
         } else {
             Style::default()
                 .fg(if attention {
@@ -278,6 +305,9 @@ pub(super) fn render_mobile_header(
                 label_style,
             );
         }
+        let Some(snapshot) = snapshot else {
+            return;
+        };
         let start = area.x + 1 + name_width;
         let remaining = area.right().saturating_sub(start);
         let summary_width = if remaining >= 35 { 14 } else { 0 };
@@ -391,15 +421,24 @@ fn workspace_tab_position<'a>(
     snapshot: &'a ClientShellSnapshot,
     workspace: &ClientShellWorkspace,
 ) -> (usize, usize, &'a str) {
+    tab_position(
+        snapshot
+            .tabs
+            .iter()
+            .filter(|tab| tab.workspace_id == workspace.workspace_id),
+        &workspace.active_tab_id,
+    )
+}
+
+fn tab_position<'a>(
+    tabs: impl Iterator<Item = &'a ClientShellTab>,
+    active_tab_id: &str,
+) -> (usize, usize, &'a str) {
     let mut count = 0;
     let (mut active, mut label) = (1, "1");
-    for tab in snapshot
-        .tabs
-        .iter()
-        .filter(|tab| tab.workspace_id == workspace.workspace_id)
-    {
+    for tab in tabs {
         count += 1;
-        if count == 1 || tab.tab_id == workspace.active_tab_id {
+        if count == 1 || tab.tab_id == active_tab_id {
             active = count;
             label = &tab.label;
         }
@@ -548,12 +587,13 @@ pub(super) fn render_mobile_switcher(
     scroll: &mut usize,
     reveal_workspace: &mut bool,
     navigation: &mut MobileNavigation,
+    spaces_expanded: bool,
+    revealed_info: Option<&(Rect, WorkspaceNavigationTarget)>,
     previous_pane: Option<&PaneKey>,
     previous_choice: Option<PaneChoice>,
     hits: &mut ShellHitMap,
 ) {
     if viewport.is_empty() {
-        *scroll = 0;
         return;
     }
 
@@ -601,7 +641,6 @@ pub(super) fn render_mobile_switcher(
             }
         }
         (ClientMobileMenu::Tabs, MobileScope::Panes(_)) => Cow::Borrowed("Panes"),
-        (ClientMobileMenu::Spaces, MobileScope::Info) => Cow::Borrowed("Info"),
         (ClientMobileMenu::Agents, _) => snapshot
             .agent_view_label
             .as_deref()
@@ -617,33 +656,40 @@ pub(super) fn render_mobile_switcher(
     let title_left = viewport.x + scrollbar_width;
     let title_width = viewport.width - scrollbar_width;
     let toggle = match menu {
-        ClientMobileMenu::Agents if *scope == MobileScope::Attention => {
-            Some(("Agents".into(), MobileScope::Directory))
-        }
+        ClientMobileMenu::Agents if *scope == MobileScope::Attention => Some((
+            "Agents".into(),
+            ClientMobileTarget::Scope(MobileScope::Directory),
+        )),
         ClientMobileMenu::Agents => Some((
             if title_width >= 20 {
                 format!("Attention {total}").into()
             } else {
                 "Attn".into()
             },
-            MobileScope::Attention,
+            ClientMobileTarget::Scope(MobileScope::Attention),
         )),
-        ClientMobileMenu::Tabs if matches!(scope, MobileScope::Panes(_)) => {
-            Some(("Tabs".into(), MobileScope::Directory))
-        }
+        ClientMobileMenu::Tabs if matches!(scope, MobileScope::Panes(_)) => Some((
+            "Tabs".into(),
+            ClientMobileTarget::Scope(MobileScope::Directory),
+        )),
         ClientMobileMenu::Tabs if panes_in_workspace >= 2 => active_endpoint
             .zip(snapshot.focused_workspace_id.as_deref())
             .and_then(|(endpoint, id)| WorkspaceNavigationTarget::from_endpoint(endpoint, id))
             .map(|location| {
                 (
                     format!("Panes {panes_in_workspace}").into(),
-                    MobileScope::Panes(location),
+                    ClientMobileTarget::Scope(MobileScope::Panes(location)),
                 )
             }),
-        ClientMobileMenu::Spaces if *scope == MobileScope::Info => {
-            Some(("Spaces".into(), MobileScope::Directory))
-        }
-        ClientMobileMenu::Spaces => Some(("Info".into(), MobileScope::Info)),
+        ClientMobileMenu::Spaces => Some((
+            match (title_width, spaces_expanded) {
+                (13.., true) => "Tabs ▾",
+                (13.., false) => "Tabs ▸",
+                _ => "Tabs",
+            }
+            .into(),
+            ClientMobileTarget::SpaceTabsToggle,
+        )),
         _ => None,
     };
     let mut title_right = viewport.right();
@@ -654,8 +700,7 @@ pub(super) fn render_mobile_switcher(
             ClientMobileMenu::Agents if *scope == MobileScope::Attention => 4,
             ClientMobileMenu::Agents => 6,
             ClientMobileMenu::Tabs => 4,
-            ClientMobileMenu::Spaces if *scope == MobileScope::Info => 4,
-            ClientMobileMenu::Spaces => 6,
+            ClientMobileMenu::Spaces => 1,
             _ => 1,
         };
         if title_width >= width + 1 + title_min {
@@ -670,10 +715,8 @@ pub(super) fn render_mobile_switcher(
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             );
-            hits.mobile_targets.push((
-                Rect::new(x, viewport.y, width, 1),
-                ClientMobileTarget::Scope(target),
-            ));
+            hits.mobile_targets
+                .push((Rect::new(x, viewport.y, width, 1), target));
             title_right = x - 1;
         }
     }
@@ -688,7 +731,6 @@ pub(super) fn render_mobile_switcher(
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
     );
     if viewport.height == 1 {
-        *scroll = 0;
         return;
     }
 
@@ -697,10 +739,8 @@ pub(super) fn render_mobile_switcher(
     } else {
         1
     };
-    let gap = columns - 1;
-    let card_width = (viewport.width - scrollbar_width - gap) / columns;
-    let inset = u16::from(card_width >= 3);
-    let content_width = card_width - 2 * inset;
+    let grid_width = viewport.width - scrollbar_width;
+    let content_width = card_content_width(grid_width, columns);
     let detail_height = DETAIL_HEIGHT.min(viewport.height - 1);
     let groups = match (menu, scope) {
         (ClientMobileMenu::Agents, MobileScope::Attention) => vec![MobileCardGroup::cards(
@@ -750,8 +790,11 @@ pub(super) fn render_mobile_switcher(
             active_endpoint_id,
             config,
             selected_workspace_id,
-            content_width,
-            *scope == MobileScope::Info,
+            grid_width,
+            columns,
+            detail_height,
+            viewport.height <= DETAIL_HEIGHT + 1,
+            spaces_expanded,
         ),
         (ClientMobileMenu::Menu, _) => vec![MobileCardGroup::cards(
             mobile_global_items(
@@ -809,32 +852,48 @@ pub(super) fn render_mobile_switcher(
         .sum::<usize>();
     let max_scroll =
         total_rows.saturating_sub(fitting_grid_rows(heights().rev(), viewport.height).max(1));
-    if let Some(anchor) = navigation
+    let anchor = navigation
         .viewport
         .anchor
         .as_ref()
-        .filter(|_| *scroll == navigation.viewport.scroll)
-    {
-        let mut row = 0;
-        for group in &groups {
-            if let Some(index) = group
-                .cards
-                .iter()
-                .position(|card| same_mobile_target(&card.target, &anchor.target))
-            {
-                *scroll = (row + usize::from(group.heading.is_some()) + index / column_count)
-                    .saturating_sub(anchor.rows_above);
-                break;
+        .filter(|_| *scroll == navigation.viewport.scroll);
+    let exact_row =
+        anchor.and_then(|anchor| mobile_grid_row(&groups, column_count, &anchor.target));
+    if let Some(anchor) = anchor {
+        let row = exact_row.or_else(|| {
+            if menu != ClientMobileMenu::Spaces {
+                return None;
             }
-            row += group.rows(column_count);
+            let parent = match &anchor.target {
+                ClientMobileTarget::SpaceTab { workspace, .. } => Some(workspace.clone()),
+                ClientMobileTarget::ScopedPane { choice, .. } => {
+                    Some(WorkspaceNavigationTarget::from_pane(choice))
+                }
+                _ => None,
+            };
+            parent
+                .as_ref()
+                .into_iter()
+                .chain(anchor.next_workspace.as_ref())
+                .chain(anchor.previous_workspace.as_ref())
+                .find_map(|workspace| mobile_workspace_row(&groups, column_count, workspace))
+        });
+        if let Some(row) = row {
+            let above =
+                fitting_grid_rows(heights().rev().skip(total_rows - row), anchor.lines_above);
+            *scroll = row - above;
         }
     }
     *scroll = (*scroll).min(max_scroll);
     if *reveal_workspace && menu == ClientMobileMenu::Spaces && navigation.in_directory() {
         *reveal_workspace = false;
-        if let Some(row) = selected_workspace_id
-            .and_then(|selected| selected_workspace_grid_row(&groups, column_count, selected))
-        {
+        if let Some(row) = selected_workspace_id.and_then(|selected| {
+            mobile_grid_row(
+                &groups,
+                column_count,
+                &ClientMobileTarget::Workspace(selected.clone()),
+            )
+        }) {
             let visible = fitting_grid_rows(heights().skip(*scroll), viewport.height);
             if row < *scroll {
                 *scroll = row;
@@ -865,34 +924,65 @@ pub(super) fn render_mobile_switcher(
     } else {
         [palette.surface0, palette.surface_dim]
     };
-    let mut first_visible = None;
+    let visible_end = *scroll + fitting_grid_rows(heights().skip(*scroll), viewport.height);
+    let visible = *scroll..visible_end;
+    let anchored_card = anchor
+        .zip(exact_row)
+        .filter(|(_, row)| visible.contains(row))
+        .map(|(anchor, row)| (row, &anchor.target))
+        .or_else(|| first_mobile_card(&groups, column_count, visible, menu));
+    let anchor = anchored_card.map(|(row, target)| {
+        let (previous_workspace, next_workspace) = if menu == ClientMobileMenu::Spaces {
+            workspace_neighbors(&groups, target)
+        } else {
+            (None, None)
+        };
+        MobileScrollAnchor {
+            target: target.clone(),
+            lines_above: heights().skip(*scroll).take(row - *scroll).sum(),
+            previous_workspace,
+            next_workspace,
+        }
+    });
     let mut group_row = 0;
     let mut y = viewport.y;
+    if menu == ClientMobileMenu::Spaces && *scroll > 0 {
+        let mut row = 0;
+        let mut heading = None;
+        for group in &groups {
+            if row >= *scroll {
+                if row == *scroll && group.heading.is_some() {
+                    heading = None;
+                }
+                break;
+            }
+            if group.heading.is_some() {
+                heading = group.heading.as_ref();
+            }
+            row += group.rows(column_count);
+        }
+        if let Some(heading) = heading {
+            let style = Style::default().fg(palette.overlay1);
+            let x = put_segment(
+                buffer,
+                (title_left + display_width("spaces")).min(title_right),
+                viewport.y - 1,
+                title_right,
+                " · ",
+                style,
+            );
+            put_text(
+                buffer,
+                x,
+                viewport.y - 1,
+                title_right - x,
+                &heading.title,
+                style,
+            );
+        }
+    }
     for group in groups {
         if let Some(heading) = &group.heading {
-            if menu == ClientMobileMenu::Spaces
-                && group_row < *scroll
-                && *scroll < group_row + group.rows(column_count)
-            {
-                let style = Style::default().fg(palette.overlay1);
-                let title_y = viewport.y - 1;
-                let x = put_segment(
-                    buffer,
-                    viewport.x + scrollbar_width + display_width("spaces"),
-                    title_y,
-                    title_right,
-                    " · ",
-                    style,
-                );
-                put_text(
-                    buffer,
-                    x,
-                    title_y,
-                    title_right.saturating_sub(x),
-                    &heading.title,
-                    style,
-                );
-            }
             if group_row >= *scroll {
                 if viewport.bottom() - y < heading.height() {
                     break;
@@ -932,23 +1022,51 @@ pub(super) fn render_mobile_switcher(
             group_row += 1;
         }
         let card_rows = group.card_rows(column_count);
+        let row_columns = group.columns(column_count);
+        let gap = row_columns as u16 - 1;
+        let card_width = (grid_width - gap) / row_columns as u16;
         let start = scroll.saturating_sub(group_row).min(card_rows);
         let shown =
             (card_rows - start).min(usize::from((viewport.bottom() - y) / group.card_height));
         for (index, card) in group
             .cards
             .into_iter()
-            .skip(start * column_count)
-            .take(shown * column_count)
+            .skip(start * row_columns)
+            .take(shown * row_columns)
             .enumerate()
         {
-            let card_row = group_row + start + index / column_count;
-            let rect = Rect::new(
-                viewport.x + (index % column_count) as u16 * (card_width + gap),
-                y + (index / column_count) as u16 * group.card_height,
+            let card_row = group_row + start + index / row_columns;
+            let mut rect = Rect::new(
+                viewport.x + (index % row_columns) as u16 * (card_width + gap),
+                y + (index / row_columns) as u16 * group.card_height,
                 card_width,
                 group.card_height,
             );
+            if let Some((area, revealed)) = revealed_info {
+                if *area == rect
+                    && rect.width >= 4
+                    && matches!(&card.target, ClientMobileTarget::Workspace(target) if target == revealed)
+                {
+                    let (label, width) = if rect.width >= 10 {
+                        ("Info", 5)
+                    } else {
+                        ("i", 2)
+                    };
+                    let info = Rect::new(rect.x, rect.y, width, rect.height);
+                    let style = Style::default()
+                        .fg(palette.panel_bg)
+                        .bg(palette.accent)
+                        .add_modifier(Modifier::BOLD);
+                    buffer.set_style(info, style);
+                    put_text(buffer, info.x, info.y, info.width, label, style);
+                    hits.mobile_targets
+                        .push((info, ClientMobileTarget::WorkspaceInfo(revealed.clone())));
+                    rect.x += width;
+                    rect.width -= width;
+                }
+            }
+            let inset = u16::from(rect.width >= 3);
+            let content_width = rect.width - 2 * inset;
             let background = if card.active {
                 palette.surface1
             } else {
@@ -987,12 +1105,6 @@ pub(super) fn render_mobile_switcher(
                 buffer.set_line(rect.x + inset, y, line, content_width);
             }
             if card.target != ClientMobileTarget::Unavailable {
-                if first_visible.is_none() {
-                    first_visible = Some(MobileScrollAnchor {
-                        target: card.target.clone(),
-                        rows_above: card_row.saturating_sub(*scroll),
-                    });
-                }
                 hits.mobile_targets.push((rect, card.target));
             }
         }
@@ -1003,9 +1115,81 @@ pub(super) fn render_mobile_switcher(
         }
     }
     navigation.viewport = MobileViewport {
-        anchor: first_visible,
+        anchor,
         scroll: *scroll,
     };
+}
+
+fn first_mobile_card<'a>(
+    groups: &'a [MobileCardGroup<'_>],
+    columns: usize,
+    visible: std::ops::Range<usize>,
+    menu: ClientMobileMenu,
+) -> Option<(usize, &'a ClientMobileTarget)> {
+    let mut row = 0;
+    for group in groups {
+        row += usize::from(group.heading.is_some());
+        let end = row + group.card_rows(columns);
+        if row >= visible.end {
+            break;
+        }
+        if end > visible.start {
+            let columns = group.columns(columns);
+            let start = visible.start.saturating_sub(row) * columns;
+            let limit = (visible.end - row) * columns;
+            if let Some((index, card)) = group
+                .cards
+                .iter()
+                .enumerate()
+                .take(limit)
+                .skip(start)
+                .find(|(_, card)| {
+                    card.target != ClientMobileTarget::Unavailable
+                        && !(menu == ClientMobileMenu::Spaces
+                            && card.target == ClientMobileTarget::NewWorkspace)
+                })
+            {
+                return Some((row + index / columns, &card.target));
+            }
+        }
+        row = end;
+    }
+    None
+}
+
+fn workspace_neighbors(
+    groups: &[MobileCardGroup<'_>],
+    target: &ClientMobileTarget,
+) -> (
+    Option<WorkspaceNavigationTarget>,
+    Option<WorkspaceNavigationTarget>,
+) {
+    let (endpoint, workspace) = match target {
+        ClientMobileTarget::Workspace(workspace)
+        | ClientMobileTarget::SpaceTab { workspace, .. } => {
+            (&workspace.endpoint_id, workspace.workspace_id.as_str())
+        }
+        ClientMobileTarget::ScopedPane { choice, .. } => {
+            (&choice.key.endpoint_id, choice.workspace_id.as_str())
+        }
+        _ => return (None, None),
+    };
+    let mut workspaces =
+        groups
+            .iter()
+            .flat_map(|group| &group.cards)
+            .filter_map(|card| match &card.target {
+                ClientMobileTarget::Workspace(workspace) => Some(workspace),
+                _ => None,
+            });
+    let mut previous: Option<&WorkspaceNavigationTarget> = None;
+    while let Some(candidate) = workspaces.next() {
+        if candidate.matches(endpoint, workspace) {
+            return (previous.cloned(), workspaces.next().cloned());
+        }
+        previous = Some(candidate);
+    }
+    (None, None)
 }
 
 fn same_mobile_target(left: &ClientMobileTarget, right: &ClientMobileTarget) -> bool {
@@ -1027,25 +1211,48 @@ fn fitting_grid_rows(heights: impl Iterator<Item = u16>, available: u16) -> usiz
         .count()
 }
 
-fn selected_workspace_grid_row(
+fn mobile_grid_row(
     groups: &[MobileCardGroup<'_>],
     columns: usize,
-    selected: &WorkspaceNavigationTarget,
+    target: &ClientMobileTarget,
+) -> Option<usize> {
+    mobile_grid_row_by(groups, columns, |candidate| {
+        same_mobile_target(candidate, target)
+    })
+}
+
+fn mobile_workspace_row(
+    groups: &[MobileCardGroup<'_>],
+    columns: usize,
+    target: &WorkspaceNavigationTarget,
+) -> Option<usize> {
+    mobile_grid_row_by(
+        groups,
+        columns,
+        |candidate| matches!(candidate, ClientMobileTarget::Workspace(candidate) if candidate == target),
+    )
+}
+
+fn mobile_grid_row_by(
+    groups: &[MobileCardGroup<'_>],
+    columns: usize,
+    mut matches: impl FnMut(&ClientMobileTarget) -> bool,
 ) -> Option<usize> {
     let mut row = 0;
     for group in groups {
-        if let Some(index) = group.cards.iter().position(|card| {
-            matches!(
-                &card.target,
-                ClientMobileTarget::Workspace { endpoint_id, workspace_id }
-                    if selected.matches(endpoint_id, workspace_id)
-            )
-        }) {
-            return Some(row + usize::from(group.heading.is_some()) + index / columns);
+        if let Some(index) = group.cards.iter().position(|card| matches(&card.target)) {
+            return Some(
+                row + usize::from(group.heading.is_some()) + index / group.columns(columns),
+            );
         }
         row += group.rows(columns);
     }
     None
+}
+
+fn card_content_width(grid_width: u16, columns: u16) -> u16 {
+    let width = (grid_width - (columns - 1)) / columns;
+    width - 2 * u16::from(width >= 3)
 }
 
 fn mobile_machine_items(
@@ -1568,21 +1775,53 @@ fn mobile_workspace_groups<'a>(
     active_endpoint_id: &ClientEndpointId,
     config: &ClientShellConfig,
     selected_workspace_id: Option<&WorkspaceNavigationTarget>,
-    content_width: u16,
-    info_only: bool,
+    grid_width: u16,
+    columns: u16,
+    detail_height: u16,
+    compact: bool,
+    expanded: bool,
 ) -> Vec<MobileCardGroup<'a>> {
     let palette = &config.palette;
+    let full_width = compact || expanded;
+    let content_width = card_content_width(grid_width, if full_width { 1 } else { columns });
+    let pane_width = card_content_width(grid_width, columns);
+    let machine_names = expanded.then(|| endpoint_names(endpoints));
     let mut groups = Vec::new();
+    let mut compact_create = None;
     for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
+        let generation = endpoints[endpoint.endpoint_index].snapshot_generation;
+        let children = expanded.then(|| SpaceChildren::new(endpoint.snapshot));
+        let name = mobile_machine_name(endpoint.endpoint_id, endpoint.label);
+        let stale = endpoint.stale();
         let mut cards = Vec::new();
-        if !info_only && endpoint.endpoint_id == active_endpoint_id {
-            cards.push(MobileCard::action(
+        let mut heading = (!compact).then(|| MobileHeading {
+            title: if stale {
+                format!("@{name} · {}", mobile_endpoint_state(endpoint.status)).into()
+            } else {
+                format!("@{name}").into()
+            },
+            subtitle: None,
+            stale,
+        });
+        let new_workspace = (endpoint.endpoint_id == active_endpoint_id && !stale).then(|| {
+            MobileCard::action(
                 "+ new workspace",
                 ClientMobileTarget::NewWorkspace,
                 palette,
                 content_width,
-            ));
-        }
+            )
+        });
+        let new_workspace = if compact {
+            if new_workspace.is_some() {
+                compact_create = new_workspace;
+            }
+            None
+        } else if !expanded {
+            cards.extend(new_workspace);
+            None
+        } else {
+            new_workspace
+        };
         let summaries =
             mobile_agent_summaries(&endpoint.snapshot.agents, |agent| &agent.workspace_id);
         for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
@@ -1622,8 +1861,17 @@ fn mobile_workspace_groups<'a>(
             } else {
                 status_color(workspace.agent_status, palette)
             };
-            let (active_tab, count, tab_label) =
-                workspace_tab_position(endpoint.snapshot, workspace);
+            let tabs = children
+                .as_ref()
+                .and_then(|children| children.tabs.get(workspace.workspace_id.as_str()));
+            let (active_tab, count, tab_label) = if expanded {
+                tab_position(
+                    tabs.into_iter().flatten().copied(),
+                    &workspace.active_tab_id,
+                )
+            } else {
+                workspace_tab_position(endpoint.snapshot, workspace)
+            };
             let tab = if count > 1 {
                 let position = format!("{active_tab}/{count}");
                 let name_width = content_width.saturating_sub(display_width(&position) + 3);
@@ -1657,80 +1905,244 @@ fn mobile_workspace_groups<'a>(
                 ),
                 None => tab,
             };
-            let agent_line = mobile_agent_summary_line(
-                summaries.get(workspace.workspace_id.as_str()),
-                workspace.agent_status,
-                palette,
-                content_width,
-            )
-            .style(Style::default().add_modifier(dim));
+            let title_style = Style::default()
+                .fg(foreground)
+                .add_modifier(Modifier::BOLD | dim);
+            let title = if compact && detail_height > 1 {
+                Line::from(Span::styled(
+                    crate::ui::clipped_context(workspace_label, usize::from(content_width))
+                        .into_owned(),
+                    title_style,
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        connector,
+                        Style::default().fg(palette.overlay0).add_modifier(dim),
+                    ),
+                    Span::styled(
+                        status_icon(workspace.agent_status, config.status_indicators),
+                        Style::default().fg(status).add_modifier(dim),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        crate::ui::clipped_context(
+                            workspace_label,
+                            usize::from(content_width.saturating_sub(display_width(connector) + 2)),
+                        )
+                        .into_owned(),
+                        title_style,
+                    ),
+                ])
+            };
+            let summary = if compact {
+                Line::from(Span::styled(
+                    crate::ui::clipped_context(&format!("@{name}"), usize::from(content_width))
+                        .into_owned(),
+                    Style::default().fg(palette.overlay1).add_modifier(dim),
+                ))
+            } else {
+                mobile_agent_summary_line(
+                    summaries.get(workspace.workspace_id.as_str()),
+                    workspace.agent_status,
+                    palette,
+                    content_width,
+                )
+                .style(Style::default().add_modifier(dim))
+            };
+            let target = WorkspaceNavigationTarget::for_snapshot(
+                endpoint.endpoint_id,
+                endpoint.snapshot,
+                generation,
+                &workspace.workspace_id,
+            );
             cards.push(MobileCard {
                 lines: [
-                    Line::from(vec![
-                        Span::styled(
-                            connector,
-                            Style::default().fg(palette.overlay0).add_modifier(dim),
-                        ),
-                        Span::styled(
-                            status_icon(workspace.agent_status, config.status_indicators),
-                            Style::default().fg(status).add_modifier(dim),
-                        ),
-                        Span::raw(" "),
-                        Span::styled(
-                            crate::ui::clipped_context(
-                                workspace_label,
-                                usize::from(
-                                    content_width.saturating_sub(display_width(connector) + 2),
-                                ),
-                            )
-                            .into_owned(),
-                            Style::default()
-                                .fg(foreground)
-                                .add_modifier(Modifier::BOLD | dim),
-                        ),
-                    ]),
-                    agent_line,
+                    title,
+                    summary,
                     Line::from(Span::styled(
                         crate::ui::truncate_end(&detail, usize::from(content_width)),
                         Style::default().fg(palette.overlay0).add_modifier(dim),
                     )),
                 ],
                 active,
-                target: if info_only {
-                    ClientMobileTarget::WorkspaceInfo(WorkspaceNavigationTarget::for_snapshot(
-                        endpoint.endpoint_id,
-                        endpoint.snapshot,
-                        endpoints[endpoint.endpoint_index].snapshot_generation,
-                        &workspace.workspace_id,
-                    ))
-                } else {
-                    ClientMobileTarget::Workspace {
-                        endpoint_id: endpoint.endpoint_id.clone(),
-                        workspace_id: workspace.workspace_id.clone(),
-                    }
-                },
+                target: ClientMobileTarget::Workspace(target.clone()),
             });
+            if let (Some(children), Some(tabs)) = (&children, tabs) {
+                groups.push(MobileCardGroup {
+                    heading: heading.take(),
+                    cards: std::mem::take(&mut cards),
+                    card_height: detail_height,
+                    full_width,
+                });
+                let context = SpacePaneContext {
+                    endpoint,
+                    generation,
+                    workspace,
+                    target: &target,
+                    machine: name,
+                    duplicate_machine: machine_names
+                        .as_ref()
+                        .is_some_and(|names| names.get(name).copied().unwrap_or_default() > 1),
+                    active_endpoint: endpoint.endpoint_id == active_endpoint_id,
+                };
+                children.push_groups(
+                    &mut groups,
+                    tabs,
+                    &context,
+                    palette,
+                    content_width,
+                    pane_width,
+                    detail_height,
+                );
+            }
         }
+        cards.extend(new_workspace);
         if !cards.is_empty() {
-            let name = mobile_machine_name(endpoint.endpoint_id, endpoint.label);
-            let title = if endpoint.stale() {
-                format!("@{name} · {}", mobile_endpoint_state(endpoint.status))
-            } else {
-                format!("@{name}")
-            };
             groups.push(MobileCardGroup {
-                heading: Some(MobileHeading {
-                    title: title.into(),
-                    subtitle: None,
-                    stale: endpoint.stale(),
-                }),
+                heading,
                 cards,
-                card_height: DETAIL_HEIGHT,
+                card_height: detail_height,
+                full_width,
             });
         }
     }
+    if let Some(card) = compact_create {
+        groups.push(MobileCardGroup::cards(vec![card], detail_height).full_width());
+    }
 
     groups
+}
+
+struct SpaceChildren<'a> {
+    tabs: HashMap<&'a str, Vec<&'a ClientShellTab>>,
+    panes: HashMap<(&'a str, &'a str), Vec<&'a ClientShellPane>>,
+    agents: HashMap<&'a str, &'a ClientShellAgent>,
+}
+
+struct SpacePaneContext<'a> {
+    endpoint: super::aggregate_navigation::CachedEndpointSnapshot<'a>,
+    generation: Option<u64>,
+    workspace: &'a ClientShellWorkspace,
+    target: &'a WorkspaceNavigationTarget,
+    machine: &'a str,
+    duplicate_machine: bool,
+    active_endpoint: bool,
+}
+
+impl<'a> SpaceChildren<'a> {
+    fn new(snapshot: &'a ClientShellSnapshot) -> Self {
+        let mut tabs = HashMap::<_, Vec<_>>::new();
+        let mut panes = HashMap::<_, Vec<_>>::new();
+        for tab in &snapshot.tabs {
+            tabs.entry(tab.workspace_id.as_str()).or_default().push(tab);
+        }
+        for pane in &snapshot.panes {
+            panes
+                .entry((pane.workspace_id.as_str(), pane.tab_id.as_str()))
+                .or_default()
+                .push(pane);
+        }
+        let agents = snapshot
+            .agents
+            .iter()
+            .map(|agent| (agent.pane_id.as_str(), agent))
+            .collect();
+        Self {
+            tabs,
+            panes,
+            agents,
+        }
+    }
+
+    fn push_groups(
+        &self,
+        groups: &mut Vec<MobileCardGroup<'_>>,
+        tabs: &[&ClientShellTab],
+        context: &SpacePaneContext<'_>,
+        palette: &Palette,
+        full_width: u16,
+        pane_width: u16,
+        height: u16,
+    ) {
+        let stale = context.endpoint.stale();
+        let dim = if stale {
+            Modifier::DIM
+        } else {
+            Modifier::empty()
+        };
+        for tab in tabs {
+            let label = format!("  ↳ Tab {} · {}", tab.number, tab.label);
+            let tab_card = MobileCard {
+                lines: [
+                    Line::from(Span::styled(
+                        crate::ui::truncate_end(&label, usize::from(full_width)),
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD | dim),
+                    )),
+                    Line::default(),
+                    Line::default(),
+                ],
+                active: !stale && context.active_endpoint && tab.focused,
+                target: ClientMobileTarget::SpaceTab {
+                    workspace: context.target.clone(),
+                    tab_id: tab.tab_id.clone(),
+                },
+            };
+            groups.push(MobileCardGroup::cards(vec![tab_card], 1).full_width());
+            let Some(panes) = self
+                .panes
+                .get(&(tab.workspace_id.as_str(), tab.tab_id.as_str()))
+            else {
+                continue;
+            };
+            let cards = panes
+                .iter()
+                .map(|pane| {
+                    let agent = self.agents.get(pane.pane_id.as_str()).filter(|agent| {
+                        agent.tab_id == pane.tab_id && agent.workspace_id == pane.workspace_id
+                    });
+                    let choice = PaneChoice::from_snapshot(
+                        context.endpoint.endpoint_id,
+                        context.generation,
+                        context.endpoint.snapshot,
+                        pane,
+                    );
+                    let mut card = scoped_pane_card(
+                        choice,
+                        PaneCardLabel {
+                            machine: context.machine,
+                            machine_number: context.endpoint.endpoint_index + 1,
+                            duplicate_machine: context.duplicate_machine,
+                            name: pane
+                                .label
+                                .as_deref()
+                                .or_else(|| agent.map(|agent| mobile_agent_name(agent)))
+                                .unwrap_or("terminal"),
+                            workspace: &context.workspace.label,
+                            tab: &tab.label,
+                            status: agent.map_or(AgentStatus::Unknown, |agent| agent.agent_status),
+                            active: !stale && context.active_endpoint && pane.focused,
+                        },
+                        palette,
+                        pane_width,
+                        height,
+                    );
+                    if stale {
+                        for line in &mut card.lines {
+                            line.style = line.style.add_modifier(Modifier::DIM);
+                        }
+                    }
+                    card
+                })
+                .collect();
+            groups.push(MobileCardGroup::cards(
+                distinguish_cards(cards, height),
+                height,
+            ));
+        }
+    }
 }
 
 fn mobile_tab_items(
@@ -1904,6 +2316,7 @@ fn mobile_context_group<'a>(
         }),
         cards,
         card_height: ACTION_HEIGHT,
+        full_width: false,
     }
 }
 
@@ -2009,14 +2422,15 @@ impl ClientShellState {
             ClientMobileMenu::ALL
                 .into_iter()
                 .zip(self.hits.mobile_buttons)
-                .find_map(|(menu, rect)| super::contains(rect, point).then_some(menu))
+                .find(|(_, rect)| super::contains(*rect, point))
         } else {
             None
         };
-        if let Some(menu) = pressed_menu {
+        if let Some((menu, rect)) = pressed_menu {
             if self.mode == ClientShellMode::Navigate && self.mobile_menu == menu {
                 self.cancel_navigate(outcome);
             } else {
+                self.leave_spaces_visit();
                 self.mobile_menu = menu;
                 self.mobile_navigation = Default::default();
                 self.mobile_switcher_scroll = 0;
@@ -2033,6 +2447,9 @@ impl ClientShellState {
                 };
                 outcome.repaint = true;
             }
+            if menu == ClientMobileMenu::Spaces {
+                self.spaces_chrome_down(rect, point);
+            }
             return true;
         }
         if self.mode != ClientShellMode::Navigate {
@@ -2041,12 +2458,14 @@ impl ClientShellState {
 
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                self.spaces_pointer.presented = false;
                 self.mobile_navigation.viewport.anchor = None;
                 self.mobile_switcher_scroll = self.mobile_switcher_scroll.saturating_sub(1);
                 outcome.repaint = true;
                 return true;
             }
             MouseEventKind::ScrollDown => {
+                self.spaces_pointer.presented = false;
                 self.mobile_navigation.viewport.anchor = None;
                 self.mobile_switcher_scroll = self
                     .mobile_switcher_scroll
@@ -2059,13 +2478,42 @@ impl ClientShellState {
             _ => return true,
         }
 
-        let target = self
+        let hit = self
             .hits
             .mobile_targets
             .iter()
             .find(|(rect, _)| super::contains(*rect, point))
-            .map(|(_, target)| target.clone());
+            .cloned();
+        let target = if self.mobile_menu == ClientMobileMenu::Spaces {
+            match hit {
+                Some((_, ClientMobileTarget::SpaceTabsToggle)) if self.spaces_pointer.presented => {
+                    Some(ClientMobileTarget::SpaceTabsToggle)
+                }
+                Some((rect, target)) => match self.spaces_defer_click(rect, target, point) {
+                    Some(target) => Some(target),
+                    None => return true,
+                },
+                None => None,
+            }
+        } else {
+            hit.map(|(_, target)| target)
+        };
+        self.activate_mobile_target(target, outcome);
+        true
+    }
+
+    pub(super) fn activate_mobile_target(
+        &mut self,
+        target: Option<ClientMobileTarget>,
+        outcome: &mut ClientShellInput,
+    ) {
+        self.spaces_pointer.cancel();
         match target {
+            Some(ClientMobileTarget::SpaceTabsToggle) => {
+                self.spaces_expanded = !self.spaces_expanded;
+                self.spaces_pointer.presented = false;
+                self.hits.mobile_targets.clear();
+            }
             Some(ClientMobileTarget::Scope(scope)) => {
                 if matches!(&scope, MobileScope::Panes(location) if !self.navigation_target_valid(location))
                 {
@@ -2079,15 +2527,7 @@ impl ClientShellState {
                 }
             }
             Some(ClientMobileTarget::WorkspaceInfo(target)) => {
-                if self
-                    .endpoints
-                    .iter()
-                    .any(|endpoint| target.matches_snapshot(endpoint))
-                {
-                    self.open_workspace_info(&target.endpoint_id, &target.workspace_id);
-                } else {
-                    self.receive_endpoint_unavailable("Workspace changed; select it again".into());
-                }
+                self.open_bound_workspace_info(target);
             }
             Some(ClientMobileTarget::ScopedPane { choice, confirm }) => {
                 let in_scope = match &self.mobile_navigation.scope {
@@ -2100,6 +2540,9 @@ impl ClientShellState {
                     }
                     _ if self.mobile_menu == ClientMobileMenu::Menu => {
                         self.previous_pane_choice().as_ref() == Some(&choice)
+                    }
+                    MobileScope::Directory if self.mobile_menu == ClientMobileMenu::Spaces => {
+                        self.spaces_expanded
                     }
                     _ => false,
                 };
@@ -2136,18 +2579,11 @@ impl ClientShellState {
                     outcome,
                 );
             }
-            Some(ClientMobileTarget::Workspace {
-                endpoint_id,
-                workspace_id,
-            }) => {
-                if self.focus_or_activate(
-                    endpoint_id,
-                    ClientEndpointFocusTarget::Workspace(workspace_id),
-                    outcome,
-                ) {
-                    self.mode = ClientShellMode::Terminal;
-                    self.navigate_workspace_id = None;
-                }
+            Some(ClientMobileTarget::Workspace(workspace)) => {
+                self.focus_spaces_container(&workspace, None, outcome);
+            }
+            Some(ClientMobileTarget::SpaceTab { workspace, tab_id }) => {
+                self.focus_spaces_container(&workspace, Some(&tab_id), outcome);
             }
             Some(ClientMobileTarget::Agent {
                 endpoint_id,
@@ -2205,6 +2641,5 @@ impl ClientShellState {
             Some(ClientMobileTarget::Unavailable) | None => {}
         }
         outcome.repaint = true;
-        true
     }
 }

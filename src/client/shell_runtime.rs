@@ -26,10 +26,10 @@ pub(super) fn dispatch_client_shell_actions(
                             // The coherent target is visible before its input fence opens.
                             // Retain workspace navigation; sending remains gated below.
                             || (connection.surface_active
-                                && matches!(
+                                && (matches!(
                                     request.method,
                                     crate::api::schema::Method::WorkspaceFocus(_)
-                                )))
+                                ) || request.id.starts_with(endpoint_commands::CONTAINER_FOCUS_REQUEST_PREFIX))))
                 }) {
                     endpoint_commands.enqueue(endpoint_id, connection.generation, boot_id, request);
                 } else if let Some(shell) = shell.as_deref_mut() {
@@ -77,10 +77,10 @@ pub(super) fn dispatch_client_shell_actions(
     if endpoints.active_surface_available() {
         let active_endpoint = endpoints.active_id().clone();
         let cancelled =
-            endpoint_commands.send_next_with_pane_jump(&active_endpoint, endpoints, |id| {
+            endpoint_commands.send_next_checked(&active_endpoint, endpoints, |id, generation| {
                 shell
                     .as_deref()
-                    .is_some_and(|shell| shell.accepts_pane_jump_command(id))
+                    .is_some_and(|shell| shell.accepts_queued_focus_request(id, generation))
             });
         if let Some(shell) = shell {
             for request_id in cancelled {
@@ -263,6 +263,42 @@ pub(super) fn take_ready_local_activation(
         })
 }
 
+pub(super) fn select_endpoint_before_activation(
+    catalog: &mut endpoint::EndpointCatalog,
+    endpoint_id: &endpoint::ClientEndpointId,
+    target: Option<&shell::ClientEndpointFocusTarget>,
+) -> Option<bool> {
+    // Qualified navigation must not become a bare machine selection on failure.
+    (!target.is_some_and(shell::ClientEndpointFocusTarget::defer_endpoint_selection))
+        .then(|| catalog.select_endpoint(endpoint_id))
+}
+
+pub(super) fn selected_endpoint_needing_surface(
+    state: &ClientState,
+    endpoints: &endpoint::EndpointRegistry,
+    catalog: &endpoint::EndpointCatalog,
+) -> Option<endpoint::ClientEndpointId> {
+    let selected = catalog
+        .selected_profile
+        .as_ref()
+        .map_or(endpoint::ClientEndpointId::Local, |id| {
+            endpoint::ClientEndpointId::Ssh(id.clone())
+        });
+    let shell = state.shell.as_ref()?;
+    let active = endpoints.active_id();
+    (endpoints
+        .connection(&selected)
+        .is_some_and(|connection| !connection.surface_active)
+        && shell.endpoint_has_snapshot(&selected)
+        && (!endpoints
+            .connection(active)
+            .is_some_and(|connection| connection.surface_active)
+            || shell.endpoint_boot_id(active).is_some())
+        && state.deferred_local_activation.is_none()
+        && (active == &selected || !shell.pane_jump_blocks_input()))
+    .then_some(selected)
+}
+
 pub(super) fn begin_endpoint_activation(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
@@ -279,20 +315,34 @@ pub(super) fn begin_endpoint_activation(
         .as_ref()
         .and_then(shell::ClientEndpointFocusTarget::pane_jump_id);
     if target.as_ref().is_some_and(|target| {
-        matches!(target, shell::ClientEndpointFocusTarget::PaneAtBoot { .. })
+        (matches!(target, shell::ClientEndpointFocusTarget::PaneAtBoot { .. })
+            || target.container_method_name().is_some())
             && !state.shell.as_ref().is_some_and(|shell| {
-                shell.pane_focus_target_is_current(&endpoint_id, target)
+                shell.focus_target_is_current(&endpoint_id, target)
                     && endpoints
                         .connection(&endpoint_id)
                         .is_some_and(|connection| {
-                            shell
-                                .endpoint_snapshot_identity(&endpoint_id, connection.generation)
-                                .is_some()
+                            target.matches_generation(connection.generation)
+                                && target.container_method_name().is_none_or(|method| {
+                                    connection.negotiation.supports_method(method)
+                                })
+                                && shell
+                                    .endpoint_snapshot_identity(&endpoint_id, connection.generation)
+                                    .is_some()
                         })
             })
     }) {
-        if let (Some(shell), Some(id)) = (state.shell.as_mut(), jump_id) {
-            shell.reject_stale_pane_jump_intent(id);
+        if let Some(shell) = state.shell.as_mut() {
+            if let Some(id) = jump_id {
+                shell.reject_stale_pane_jump_intent(id);
+            } else if target
+                .as_ref()
+                .is_some_and(|target| target.container_method_name().is_some())
+            {
+                shell.receive_endpoint_unavailable(
+                    "The selected workspace or tab is no longer available.".into(),
+                );
+            }
         }
         return Ok(());
     }
@@ -363,16 +413,19 @@ pub(super) fn begin_endpoint_activation(
             .is_some_and(|connection| connection.surface_active);
     if already_active {
         if let (Some(shell), Some(target)) = (state.shell.as_mut(), target) {
-            let actions = shell.focus_endpoint_target(target);
+            let outcome = shell.focus_endpoint_target(target);
+            for release in outcome.requests {
+                write_to_server(endpoints, &release).map_err(ClientError::ConnectionLost)?;
+            }
             let (_, repaint) = dispatch_client_shell_actions(
-                actions,
+                outcome.actions,
                 endpoint_commands,
                 endpoints,
                 Some(shell),
                 &mut state.detached_process_children,
                 scheduled_activation,
             )?;
-            if repaint {
+            if repaint || outcome.repaint {
                 if let Some(frame) = shell.compose(state.reported_size.0, state.reported_size.1) {
                     state.present_frame(frame);
                 }
@@ -548,6 +601,14 @@ pub(super) fn complete_endpoint_activation_with(
             &activation,
             completion == endpoint::ActivationCompletion::Activated,
         );
+        if completion == endpoint::ActivationCompletion::Activated {
+            if let Some(target) = activation
+                .focus_target()
+                .filter(|target| target.spaces_visit().is_some())
+            {
+                shell.await_activated_spaces_focus(target);
+            }
+        }
     }
     drop(activation);
     let successor = match completion {
@@ -571,11 +632,11 @@ pub(super) fn complete_endpoint_activation_with(
     if successor.is_none() {
         let active_endpoint = endpoints.active_id().clone();
         let cancelled =
-            endpoint_commands.send_next_with_pane_jump(&active_endpoint, endpoints, |id| {
+            endpoint_commands.send_next_checked(&active_endpoint, endpoints, |id, generation| {
                 state
                     .shell
                     .as_ref()
-                    .is_some_and(|shell| shell.accepts_pane_jump_command(id))
+                    .is_some_and(|shell| shell.accepts_queued_focus_request(id, generation))
             });
         if let Some(shell) = state.shell.as_mut() {
             for request_id in cancelled {
@@ -701,26 +762,26 @@ pub(super) fn rollback_endpoint_activation(
     }
 }
 
-pub(super) fn cancel_unissued_pane_focus(
+pub(super) fn cancel_unissued_endpoint_focus(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
     pending: &mut Option<endpoint::PendingEndpointActivation>,
 ) {
     let stale = pending
         .as_ref()
-        .and_then(endpoint::PendingEndpointActivation::unissued_pane_jump)
+        .and_then(endpoint::PendingEndpointActivation::unissued_bound_focus)
         .is_some_and(|(endpoint, target)| {
             !state
                 .shell
                 .as_ref()
-                .is_some_and(|shell| shell.pane_focus_target_is_current(endpoint, target))
+                .is_some_and(|shell| shell.focus_target_is_current(endpoint, target))
         });
     if stale {
         rollback_endpoint_activation(
             state,
             endpoints,
             pending,
-            "The pending pane selection was cancelled or changed.".into(),
+            "The pending selection was cancelled or changed.".into(),
             false,
         );
     }

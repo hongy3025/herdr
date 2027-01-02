@@ -272,7 +272,7 @@ pub(super) fn render_shell(
         super::mobile::render_mobile_header(
             buffer,
             layout.mobile_header,
-            snapshot,
+            Some(snapshot),
             config,
             mobile_menu,
             super::mobile::mobile_machine_name(state.active_endpoint_id, endpoint_label),

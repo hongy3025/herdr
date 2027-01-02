@@ -38,11 +38,16 @@ impl ClientShellState {
                 )
             });
         }
+        self.spaces_pointer.cancel();
+        self.spaces_pointer.presented = false;
         self.hits.mobile_targets.retain(|(_, target)| {
             !matches!(
                 target,
                 ClientMobileTarget::Scope(_)
+                    | ClientMobileTarget::Workspace(_)
                     | ClientMobileTarget::WorkspaceInfo(_)
+                    | ClientMobileTarget::SpaceTab { .. }
+                    | ClientMobileTarget::SpaceTabsToggle
                     | ClientMobileTarget::ScopedPane { .. }
             )
         });
@@ -62,6 +67,9 @@ impl ClientShellState {
                 .bg(self.config.palette.panel_bg),
         );
         self.invalidate_hits();
+        if self.render_cached_spaces(&mut buffer, layout) {
+            return FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
+        }
         let sidebar = if layout.sidebar.width > 0 {
             layout.sidebar
         } else {
@@ -203,6 +211,7 @@ impl ClientShellState {
                 &self.endpoints,
                 &self.active_endpoint_id,
                 area,
+                !layout.mobile_header.is_empty(),
                 &self.config.palette,
             ) {
                 install_navigator_hits(&mut self.hits, &mut rendered);
@@ -211,22 +220,126 @@ impl ClientShellState {
         FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
     }
 
+    fn render_cached_spaces(&mut self, buffer: &mut Buffer, layout: ClientShellLayout) -> bool {
+        if layout.mobile_header.is_empty()
+            || self.mode != ClientShellMode::Navigate
+            || self.mobile_menu != ClientMobileMenu::Spaces
+            || !matches!(self.overlay, None | Some(ClientShellOverlay::Navigator(_)))
+        {
+            return false;
+        }
+        let Some(snapshot) = self.snapshot.as_deref().or_else(|| {
+            self.endpoints
+                .iter()
+                .find_map(|endpoint| endpoint.snapshot.as_deref())
+        }) else {
+            return false;
+        };
+        let palette = &self.config.palette;
+        let endpoint = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.endpoint_id == self.active_endpoint_id);
+        let active_label = endpoint.map_or("Local", |endpoint| endpoint.label.as_str());
+        let active_status = endpoint.map(|endpoint| endpoint.status);
+        super::mobile::render_mobile_header(
+            buffer,
+            layout.mobile_header,
+            self.snapshot.as_deref(),
+            &self.config,
+            self.overlay.is_none().then_some(ClientMobileMenu::Spaces),
+            super::mobile::mobile_machine_name(&self.active_endpoint_id, active_label),
+            super::attention::attention_total(&self.endpoints),
+            &mut self.hits,
+        );
+        let mut area = layout.pane_surface;
+        if let Some(status) = active_status.filter(|status| *status != ClientEndpointStatus::Online)
+        {
+            let banner = endpoint_notices::render_lifecycle_banner(
+                buffer,
+                area,
+                active_label,
+                status,
+                0,
+                palette,
+            );
+            area.y += banner.height;
+            area.height -= banner.height;
+        }
+        if let Some(notice) = &self.visible_endpoint_notice {
+            self.hits.notification_toast =
+                endpoint_notices::render_mobile_banner(buffer, area, notice, false, palette);
+            area = unobscured_rows(area, [self.hits.notification_toast]);
+        }
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_ref() {
+            self.hits.navigator_constrained = area.height < 6;
+            if let Some(mut rendered) = render::render_navigator_overlay(
+                buffer,
+                navigator,
+                &self.endpoints,
+                &self.active_endpoint_id,
+                area,
+                true,
+                palette,
+            ) {
+                install_navigator_hits(&mut self.hits, &mut rendered);
+            }
+        } else {
+            let selected = self
+                .navigate_workspace_id
+                .as_ref()
+                .filter(|target| self.navigation_target_valid(target));
+            super::mobile::render_mobile_switcher(
+                buffer,
+                area,
+                ClientMobileMenu::Spaces,
+                snapshot,
+                &self.endpoints,
+                &self.active_endpoint_id,
+                &self.config,
+                selected,
+                &mut self.mobile_switcher_scroll,
+                &mut self.reveal_mobile_workspace,
+                &mut self.mobile_navigation,
+                self.spaces_expanded,
+                self.spaces_pointer.revealed.as_ref(),
+                None,
+                None,
+                &mut self.hits,
+            );
+        }
+        true
+    }
+
     pub(crate) fn compose(
         &mut self,
         cols: u16,
         rows: u16,
     ) -> Option<crate::client::frame_output::ComposedFrame> {
-        let frame = self.compose_frame(cols, rows);
+        let epoch = self.spaces_pointer.stage_frame();
+        let mut frame = self.compose_frame(cols, rows, epoch);
+        if let Some(frame) = frame.as_mut() {
+            frame.mobile_hits_epoch = Some(epoch);
+        }
         if frame.is_none() {
             self.invalidate_unpresented_navigation_hits();
         }
         frame
     }
 
+    pub(crate) fn record_mobile_presentation(&mut self, epoch: Option<u64>) {
+        if let Some(epoch) = epoch {
+            if self.spaces_pointer.record_frame(epoch, &self.hits) {
+                self.confirm_spaces_focus_presentation(epoch);
+            }
+        }
+    }
+
     fn compose_frame(
         &mut self,
         cols: u16,
         rows: u16,
+        epoch: u64,
     ) -> Option<crate::client::frame_output::ComposedFrame> {
         self.last_composed_at = Some(std::time::Instant::now());
         self.selection_repaint_deadline = None;
@@ -241,9 +354,21 @@ impl ClientShellState {
                 self.navigate_workspace_id = None;
             }
         }
-        if self.last_composed_size != Some((cols, rows)) && self.mode == ClientShellMode::Navigate {
-            self.reveal_navigation_workspace = true;
-            self.reveal_mobile_workspace = true;
+        if self.last_composed_size != Some((cols, rows)) {
+            self.spaces_pointer.cancel();
+            if cols > self.config.mobile_width_threshold
+                && self
+                    .last_composed_size
+                    .is_some_and(|(width, _)| width <= self.config.mobile_width_threshold)
+            {
+                self.leave_spaces_visit();
+            }
+            if self.mode == ClientShellMode::Navigate {
+                self.reveal_navigation_workspace = true;
+                self.reveal_mobile_workspace |= self
+                    .last_composed_size
+                    .is_none_or(|(width, _)| width > self.config.mobile_width_threshold);
+            }
         }
         self.last_composed_size = Some((cols, rows));
         let valid_navigation_target = self.mode == ClientShellMode::Navigate
@@ -251,12 +376,6 @@ impl ClientShellState {
                 .navigate_workspace_id
                 .as_ref()
                 .is_some_and(|target| self.navigation_target_valid(target));
-        let pending_workspace_highlight =
-            self.pending_workspace_highlight.as_ref().filter(|pending| {
-                self.mode != ClientShellMode::Navigate
-                    && pending.target.endpoint_id == self.active_endpoint_id
-                    && self.navigation_target_valid(&pending.target)
-            });
         if self
             .linked_workspace
             .as_ref()
@@ -264,14 +383,9 @@ impl ClientShellState {
         {
             self.linked_workspace = None;
         }
-        let linked_workspace_highlight = self
-            .linked_workspace
-            .as_ref()
-            .filter(|target| self.navigation_target_valid(target));
         if self.snapshot.is_none() || self.pane_surface.is_none() {
             return Some(self.compose_unavailable(cols, rows).into());
         }
-        let snapshot = self.snapshot.as_deref()?;
         // Do not compose a retained surface while waiting for its matching snapshot or
         // connection generation.
         if self.pending_pane_surface.is_some()
@@ -279,13 +393,34 @@ impl ClientShellState {
         {
             return None;
         }
-        let surface = self.pane_surface.as_ref()?;
-        if snapshot.revision != surface.projection_revision {
+        if self
+            .snapshot
+            .as_deref()
+            .zip(self.pane_surface.as_ref())
+            .is_none_or(|(snapshot, surface)| snapshot.revision != surface.projection_revision)
+        {
             return None;
         }
+        let frame_mode = if self.stage_spaces_focus(epoch) {
+            self.copy_or_terminal_mode()
+        } else {
+            self.mode
+        };
+        let pending_workspace_highlight =
+            self.pending_workspace_highlight.as_ref().filter(|pending| {
+                frame_mode != ClientShellMode::Navigate
+                    && pending.target.endpoint_id == self.active_endpoint_id
+                    && self.navigation_target_valid(&pending.target)
+            });
+        let linked_workspace_highlight = self
+            .linked_workspace
+            .as_ref()
+            .filter(|target| self.navigation_target_valid(target));
+        let snapshot = self.snapshot.as_deref()?;
+        let surface = self.pane_surface.as_ref()?;
         let layout = self.layout(cols, rows);
         let mobile_menu = (!layout.mobile_header.is_empty()
-            && self.mode == ClientShellMode::Navigate
+            && frame_mode == ClientShellMode::Navigate
             && self.overlay.is_none())
         .then_some(self.mobile_menu);
         if self.last_tab_bar_width != Some(layout.tab_bar.width) {
@@ -426,7 +561,7 @@ impl ClientShellState {
             render::render_mode_bar(
                 &mut buffer,
                 mode_bar_area,
-                self.mode,
+                frame_mode,
                 self.copy_mode.as_ref(),
                 self.endpoint_error.as_deref(),
                 snapshot.update_available.is_some(),
@@ -773,6 +908,8 @@ impl ClientShellState {
                 &mut self.mobile_switcher_scroll,
                 &mut self.reveal_mobile_workspace,
                 &mut self.mobile_navigation,
+                self.spaces_expanded,
+                self.spaces_pointer.revealed.as_ref(),
                 previous_pane.as_ref(),
                 previous_choice,
                 &mut self.hits,
@@ -846,6 +983,7 @@ impl ClientShellState {
                     &self.endpoints,
                     &self.active_endpoint_id,
                     navigator_area,
+                    !layout.mobile_header.is_empty(),
                     &self.config.keybinds,
                     &self.config.palette,
                 )?;
@@ -899,7 +1037,11 @@ impl ClientShellState {
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
-        Some(crate::client::frame_output::ComposedFrame { frame, graphics })
+        Some(crate::client::frame_output::ComposedFrame {
+            frame,
+            graphics,
+            mobile_hits_epoch: None,
+        })
     }
 }
 

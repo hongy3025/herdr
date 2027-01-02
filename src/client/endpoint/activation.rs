@@ -64,6 +64,19 @@ impl PendingEndpointActivation {
         };
         let target_lease =
             endpoint_lease(shell, endpoints, &target).map_err(ActivationBeginError::Preflight)?;
+        if focus.as_ref().is_some_and(|focus| {
+            !focus.matches_generation(target_lease.generation)
+                || focus.container_method_name().is_some_and(|method| {
+                    !shell.focus_target_is_current(&target, focus)
+                        || !endpoints.connection(&target).is_some_and(|connection| {
+                            connection.negotiation.supports_method(method)
+                        })
+                })
+        }) {
+            return Err(ActivationBeginError::Preflight(
+                "The selected workspace or tab is no longer available.".into(),
+            ));
+        }
         let source_compatible = !source_available
             || endpoints
                 .connection(&source_id)
@@ -208,14 +221,16 @@ impl PendingEndpointActivation {
         self.focus.as_ref()
     }
 
-    pub(crate) fn unissued_pane_jump(
+    pub(crate) fn unissued_bound_focus(
         &self,
     ) -> Option<(
         &ClientEndpointId,
         &crate::client::shell::ClientEndpointFocusTarget,
     )> {
         let focus = self.focus.as_ref()?;
-        focus.pane_jump_id()?;
+        if focus.pane_jump_id().is_none() && focus.container_method_name().is_none() {
+            return None;
+        }
         let unissued = match &self.phase {
             ActivationPhase::ReleasingSource { .. } => true,
             ActivationPhase::ActivatingTarget {
@@ -271,7 +286,10 @@ impl PendingEndpointActivation {
         focus: Option<&crate::client::shell::ClientEndpointFocusTarget>,
     ) -> bool {
         endpoints.accepts(&self.target.endpoint_id, self.target.generation)
-            && focus.is_none_or(|target| target.matches_boot(&self.target.boot_id))
+            && focus.is_none_or(|target| {
+                target.matches_boot(&self.target.boot_id)
+                    && target.matches_generation(self.target.generation)
+            })
     }
 
     /// Replace an in-flight handoff with the latest endpoint-qualified intent. The current
@@ -390,6 +408,7 @@ impl PendingEndpointActivation {
             request_id,
             data,
             endpoints,
+            |_, _| true,
         )
     }
 
@@ -401,9 +420,26 @@ impl PendingEndpointActivation {
         request_id: &str,
         data: &[u8],
         endpoints: &mut EndpointRegistry,
+        focus_is_current: impl FnOnce(
+            &ClientEndpointId,
+            &crate::client::shell::ClientEndpointFocusTarget,
+        ) -> bool,
     ) -> SurfaceActivationProgress {
         if !self.accepts_response(endpoint_id, generation, boot_id, request_id) {
             return SurfaceActivationProgress::Stale;
+        }
+        let will_send_focus = matches!(self.phase, ActivationPhase::ReleasingSource { .. })
+            || matches!(&self.phase, ActivationPhase::ActivatingTarget { focus_request_id, focus_request_target, .. }
+                if focus_request_id.as_deref() == Some(request_id) && *focus_request_target != self.focus);
+        if will_send_focus
+            && self
+                .unissued_bound_focus()
+                .is_some_and(|(endpoint, target)| !focus_is_current(endpoint, target))
+        {
+            return SurfaceActivationProgress::Rejected {
+                message: "The pending selection was cancelled or changed.".into(),
+                source_release_rejected: false,
+            };
         }
         if let ActivationPhase::ActivatingTarget {
             focus_request_id,
@@ -647,10 +683,10 @@ impl PendingEndpointActivation {
         focus: Option<crate::client::shell::ClientEndpointFocusTarget>,
         endpoints: &mut EndpointRegistry,
     ) -> Result<(), String> {
-        if focus
-            .as_ref()
-            .is_some_and(|target| !target.matches_boot(&self.target.boot_id))
-        {
+        if focus.as_ref().is_some_and(|target| {
+            !target.matches_boot(&self.target.boot_id)
+                || !target.matches_generation(self.target.generation)
+        }) {
             return Ok(());
         }
         self.focus = focus;
@@ -1177,6 +1213,9 @@ impl PendingEndpointActivation {
         if !endpoints.accepts(&self.target.endpoint_id, self.target.generation) {
             return Err("target endpoint connection changed before focus".into());
         }
+        if !desired.matches_generation(self.target.generation) {
+            return Err("focus target belongs to another connection".into());
+        }
         let request_id = self
             .next_focus_request_id()
             .expect("desired focus creates a request id");
@@ -1273,6 +1312,16 @@ impl PendingEndpointActivation {
             }
             Some(crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id)) => {
                 evidence.focused_workspace_id.as_deref() == Some(workspace_id)
+            }
+            Some(crate::client::shell::ClientEndpointFocusTarget::ContainerAtConnection {
+                workspace_id,
+                tab_id,
+                ..
+            }) => {
+                evidence.focused_workspace_id.as_deref() == Some(workspace_id)
+                    && tab_id
+                        .as_ref()
+                        .is_none_or(|tab_id| evidence.focused_tab_id.as_deref() == Some(tab_id))
             }
             None => true,
         }

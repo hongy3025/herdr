@@ -309,7 +309,7 @@ impl ClientShellState {
         target: ClientEndpointFocusTarget,
         outcome: &mut ClientShellInput,
     ) -> bool {
-        if !self.pane_focus_target_is_current(&endpoint_id, &target) {
+        if !self.focus_target_is_current(&endpoint_id, &target) {
             return false;
         }
         self.pending_workspace_highlight = None;
@@ -325,23 +325,9 @@ impl ClientShellState {
             && endpoint_id == self.active_endpoint_id
             && !(endpoint_id.is_local() && (self.multi_endpoint_active() || !online))
         {
-            let method = match target {
-                ClientEndpointFocusTarget::Workspace(workspace_id) => {
-                    crate::api::schema::Method::WorkspaceFocus(
-                        crate::api::schema::WorkspaceTarget { workspace_id },
-                    )
-                }
-                ClientEndpointFocusTarget::Tab(tab_id) => {
-                    crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
-                }
-                ClientEndpointFocusTarget::Pane(pane_id)
-                | ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. } => {
-                    crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
-                        pane_id,
-                    })
-                }
-            };
-            self.push_endpoint_method(method, outcome);
+            let bound = target.container_method_name().is_some();
+            let queued = self.queue_endpoint_focus(target, outcome);
+            return !bound || queued;
         } else {
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id,
@@ -349,5 +335,69 @@ impl ClientShellState {
             });
         }
         true
+    }
+
+    pub(super) fn focus_spaces_container(
+        &mut self,
+        workspace: &WorkspaceNavigationTarget,
+        tab_id: Option<&str>,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        if !self.endpoint_is_online(&workspace.endpoint_id) {
+            return false;
+        }
+        let target = workspace.focus_target(tab_id, self.spaces_visit);
+        if self.focus_or_activate(workspace.endpoint_id.clone(), target, outcome) {
+            true
+        } else {
+            outcome.repaint |= self.receive_endpoint_unavailable(
+                "This workspace or tab changed or cannot be opened on this server.".into(),
+            );
+            false
+        }
+    }
+
+    pub(crate) fn focus_target_is_current(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        target: &ClientEndpointFocusTarget,
+    ) -> bool {
+        if let ClientEndpointFocusTarget::ContainerAtConnection {
+            workspace_id,
+            tab_id,
+            generation,
+            ..
+        } = target
+        {
+            let Some(endpoint) = self
+                .endpoints
+                .iter()
+                .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+            else {
+                return false;
+            };
+            return endpoint.status == ClientEndpointStatus::Online
+                && endpoint.snapshot_generation == *generation
+                && target.container_method_name().is_some_and(|method| {
+                    endpoint
+                        .methods
+                        .as_ref()
+                        .is_none_or(|methods| methods.contains(method))
+                })
+                && endpoint.snapshot.as_deref().is_some_and(|snapshot| {
+                    target.matches_boot(&snapshot.boot_id)
+                        && snapshot
+                            .workspaces
+                            .iter()
+                            .any(|workspace| &workspace.workspace_id == workspace_id)
+                        && tab_id.as_ref().is_none_or(|id| {
+                            snapshot
+                                .tabs
+                                .iter()
+                                .any(|tab| &tab.tab_id == id && &tab.workspace_id == workspace_id)
+                        })
+                });
+        }
+        self.pane_focus_target_is_current(endpoint_id, target)
     }
 }

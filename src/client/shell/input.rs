@@ -360,7 +360,11 @@ impl ClientShellState {
                         }
                     }
                 }
-                RawInputEvent::Mouse(mouse) => self.handle_mouse(mouse, &mut outcome),
+                RawInputEvent::Mouse(mouse) => {
+                    if !self.route_spaces_pointer(mouse, &mut outcome) {
+                        self.handle_mouse(mouse, &mut outcome);
+                    }
+                }
                 RawInputEvent::OuterFocusGained => {
                     self.outer_focused = Some(true);
                     outcome.query_host_appearance = true;
@@ -373,6 +377,7 @@ impl ClientShellState {
                         .push(ClientMessage::ClientShellFocus { focused: true });
                 }
                 RawInputEvent::OuterFocusLost => {
+                    outcome.repaint |= self.spaces_pointer.cancel();
                     outcome.repaint |= self.clear_link_hover();
                     self.outer_focused = Some(false);
                     self.release_input_leases(&mut outcome);
@@ -899,9 +904,14 @@ impl ClientShellState {
     ) {
         use crate::input::{KeybindAction, KeybindDispatch, KeybindMatch};
 
+        outcome.repaint |= self.spaces_pointer.cancel();
         self.pending_workspace_highlight = None;
         if key.code == KeyCode::Esc || self.config.keybinds.matches_prefix(key) {
             self.cancel_navigate(outcome);
+            return;
+        }
+        // Keystrokes entered for a pending destination are not workspace hotkeys.
+        if self.spaces_focus.is_some() {
             return;
         }
         if self.mobile_layout_active() && !self.mobile_navigation.in_directory() {
@@ -1105,6 +1115,7 @@ impl ClientShellState {
     }
 
     pub(super) fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
+        self.leave_spaces_visit();
         self.mode = self.copy_or_terminal_mode();
         self.mobile_menu = ClientMobileMenu::Spaces;
         self.navigate_workspace_id = None;

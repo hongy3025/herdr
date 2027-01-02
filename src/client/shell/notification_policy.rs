@@ -252,7 +252,7 @@ impl ClientShellState {
         (effects, repaint)
     }
 
-    pub(crate) fn pane_focus_target_is_current(
+    pub(super) fn pane_focus_target_is_current(
         &self,
         endpoint_id: &ClientEndpointId,
         target: &ClientEndpointFocusTarget,
