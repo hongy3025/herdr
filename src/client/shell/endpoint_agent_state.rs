@@ -5,6 +5,7 @@ use crate::protocol::{ClientShellAgent, ClientShellSnapshot, PaneSurfaceFrame};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EndpointAgentPresentation {
+    pub(super) attention: super::attention::AttentionCounts,
     boot_id: Option<String>,
     acknowledged: HashMap<String, u64>,
     completed: HashMap<String, u64>,
@@ -150,6 +151,7 @@ impl EndpointAgentPresentation {
             agent.agent_status = self.projected_status(agent);
         }
         project_aggregate_status(snapshot);
+        self.attention = super::attention::attention_counts(snapshot);
     }
 
     pub(super) fn acknowledge_surface(
@@ -186,6 +188,7 @@ impl EndpointAgentPresentation {
                 agent.agent_status = self.projected_status(agent);
             }
             project_aggregate_status(snapshot);
+            self.attention = super::attention::attention_counts(snapshot);
         }
         changed
     }

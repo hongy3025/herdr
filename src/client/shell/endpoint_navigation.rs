@@ -309,8 +309,7 @@ impl ClientShellState {
         target: ClientEndpointFocusTarget,
         outcome: &mut ClientShellInput,
     ) -> bool {
-        #[cfg(windows)]
-        if !self.notification_target_is_current(&endpoint_id, &target) {
+        if !self.pane_focus_target_is_current(&endpoint_id, &target) {
             return false;
         }
         self.pending_workspace_highlight = None;
@@ -322,7 +321,8 @@ impl ClientShellState {
         }
         // Local can still be displayed while a remote activation is pending.
         // Route explicit selections through the runtime so they can cancel that handoff.
-        if endpoint_id == self.active_endpoint_id
+        if target.pane_jump_id().is_none()
+            && endpoint_id == self.active_endpoint_id
             && !(endpoint_id.is_local() && (self.multi_endpoint_active() || !online))
         {
             let method = match target {
@@ -334,13 +334,8 @@ impl ClientShellState {
                 ClientEndpointFocusTarget::Tab(tab_id) => {
                     crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
                 }
-                ClientEndpointFocusTarget::Pane(pane_id) => {
-                    crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
-                        pane_id,
-                    })
-                }
-                #[cfg(windows)]
-                ClientEndpointFocusTarget::Notification { pane_id, .. } => {
+                ClientEndpointFocusTarget::Pane(pane_id)
+                | ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. } => {
                     crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
                         pane_id,
                     })

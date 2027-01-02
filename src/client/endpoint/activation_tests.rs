@@ -1419,9 +1419,10 @@ fn notification_successor_replay_rejects_a_restarted_destination() {
         );
         activation.supersede(
             ClientEndpointId::Local,
-            Some(ClientEndpointFocusTarget::Notification {
+            Some(ClientEndpointFocusTarget::PaneAtBoot {
                 pane_id: "pane_1".into(),
                 boot_id: "local-boot".into(),
+                jump_id: None,
             }),
             &mut endpoints,
         );
@@ -1623,9 +1624,10 @@ fn notification_click_on_remote_source_supersedes_a_handoff() {
         pending.unwrap().successor,
         Some(EndpointActivationIntent {
             endpoint_id: remote,
-            target: Some(ClientEndpointFocusTarget::Notification {
+            target: Some(ClientEndpointFocusTarget::PaneAtBoot {
                 pane_id: "pane_1".into(),
-                boot_id: "remote-boot".into()
+                boot_id: "remote-boot".into(),
+                jump_id: None,
             }),
         })
     );

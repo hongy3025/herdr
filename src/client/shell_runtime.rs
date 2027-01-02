@@ -10,7 +10,10 @@ pub(super) fn dispatch_client_shell_actions(
 ) -> Result<(Vec<crossterm::event::MouseEvent>, bool), ClientError> {
     let mut replay_mouse = Vec::new();
     let mut repaint = false;
-    for action in actions {
+    let pane_jump_sync = shell
+        .as_deref_mut()
+        .and_then(shell::ClientShellState::pane_jump_projection_sync_action);
+    for action in actions.into_iter().chain(pane_jump_sync) {
         match action {
             shell::ClientShellAction::Endpoint {
                 endpoint_id,
@@ -73,7 +76,12 @@ pub(super) fn dispatch_client_shell_actions(
     // must reject it; completion below resumes the committed owner's lane.
     if endpoints.active_surface_available() {
         let active_endpoint = endpoints.active_id().clone();
-        let cancelled = endpoint_commands.send_next(&active_endpoint, endpoints);
+        let cancelled =
+            endpoint_commands.send_next_with_pane_jump(&active_endpoint, endpoints, |id| {
+                shell
+                    .as_deref()
+                    .is_some_and(|shell| shell.accepts_pane_jump_command(id))
+            });
         if let Some(shell) = shell {
             for request_id in cancelled {
                 repaint |= shell.cancel_endpoint_request(&request_id);
@@ -81,6 +89,40 @@ pub(super) fn dispatch_client_shell_actions(
         }
     }
     Ok((replay_mouse, repaint))
+}
+
+/// Shell clipboard shortcuts run before ordinary input decoding. Resolve their destination
+/// through the same shell guard before reading the clipboard or an image file.
+pub(super) fn try_shell_clipboard_image(
+    state: &ClientState,
+    endpoints: &mut endpoint::EndpointRegistry,
+    bridge_active: bool,
+    clipboard_trigger: impl FnOnce() -> bool,
+    read_clipboard: impl FnOnce() -> Option<crate::platform::ClipboardImage>,
+    read_drop: impl FnOnce() -> Option<crate::platform::ClipboardImage>,
+) -> Result<bool, ClientError> {
+    if !bridge_active {
+        return Ok(false);
+    }
+    let Some(target) = state
+        .shell
+        .as_ref()
+        .and_then(shell::ClientShellState::clipboard_image_target)
+    else {
+        return Ok(false);
+    };
+    if clipboard_trigger() {
+        if let Some(image) = read_clipboard() {
+            write_remote_image_to_server(endpoints, target, image, "clipboard paste")?;
+            return Ok(true);
+        }
+        info!("clipboard image paste trigger received, but local clipboard has no image");
+    }
+    if let Some(image) = read_drop() {
+        write_remote_image_to_server(endpoints, target, image, "file drop")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(super) fn client_shell_resize_message(
@@ -233,17 +275,32 @@ pub(super) fn begin_endpoint_activation(
     now: std::time::Instant,
     scheduled_activation: &mut Option<ClientLoopEvent>,
 ) -> Result<(), ClientError> {
-    #[cfg(windows)]
+    let jump_id = target
+        .as_ref()
+        .and_then(shell::ClientEndpointFocusTarget::pane_jump_id);
     if target.as_ref().is_some_and(|target| {
-        !state
-            .shell
-            .as_ref()
-            .is_some_and(|shell| shell.notification_target_is_current(&endpoint_id, target))
+        matches!(target, shell::ClientEndpointFocusTarget::PaneAtBoot { .. })
+            && !state.shell.as_ref().is_some_and(|shell| {
+                shell.pane_focus_target_is_current(&endpoint_id, target)
+                    && endpoints
+                        .connection(&endpoint_id)
+                        .is_some_and(|connection| {
+                            shell
+                                .endpoint_snapshot_identity(&endpoint_id, connection.generation)
+                                .is_some()
+                        })
+            })
     }) {
+        if let (Some(shell), Some(id)) = (state.shell.as_mut(), jump_id) {
+            shell.reject_stale_pane_jump_intent(id);
+        }
         return Ok(());
     }
     state.deferred_local_activation = None;
     if endpoint_id.is_local() && !local_activation_metadata_ready(state, endpoints) {
+        if let Some(shell) = state.shell.as_mut() {
+            shell.bind_pane_jump_replacement_activation(&endpoint_id);
+        }
         state.deferred_local_activation = Some(endpoint::EndpointActivationIntent {
             endpoint_id,
             target,
@@ -255,14 +312,26 @@ pub(super) fn begin_endpoint_activation(
         }
         return Ok(());
     }
-    let replace_pending = endpoint_id.is_local()
-        && pending
-            .as_ref()
-            .is_some_and(|activation| !activation.can_retarget(&endpoint_id));
+    let retarget_pending = pending.as_ref().is_some_and(|activation| {
+        activation.can_retarget(&endpoint_id)
+            && activation.retarget_lease_is_current(endpoints, target.as_ref())
+    });
+    let replace_pending = endpoint_id.is_local() && pending.is_some() && !retarget_pending;
     if !replace_pending {
         if let Some(activation) = pending.as_mut() {
-            if activation.can_retarget(&endpoint_id) {
+            if retarget_pending {
+                let previous_jump = activation.pane_jump_id();
                 let retarget_error = activation.retarget(target, endpoints).err();
+                if let Some(shell) = state.shell.as_mut() {
+                    if let Some(id) = previous_jump.filter(|id| Some(*id) != jump_id) {
+                        shell.finish_pane_jump_activation(id, false);
+                    }
+                    if let Some(id) = jump_id {
+                        shell.start_pane_jump_activation(id);
+                    } else {
+                        shell.bind_pane_jump_replacement_activation(&endpoint_id);
+                    }
+                }
                 if let Some(error) = retarget_error {
                     rollback_endpoint_activation(state, endpoints, pending, error, false);
                 }
@@ -272,6 +341,9 @@ pub(super) fn begin_endpoint_activation(
                 let outcome = activation.supersede(endpoint_id, target, endpoints);
                 if let endpoint::ActivationRollback::Unavailable(message) = outcome {
                     *pending = None;
+                    if let (Some(shell), Some(id)) = (state.shell.as_mut(), jump_id) {
+                        shell.finish_pane_jump_activation(id, false);
+                    }
                     present_handoff_unavailable(state, message, None);
                 }
             }
@@ -280,6 +352,11 @@ pub(super) fn begin_endpoint_activation(
     }
     let already_active = !replace_pending
         && !force
+        && !(target.is_none()
+            && state
+                .shell
+                .as_ref()
+                .is_some_and(shell::ClientShellState::pane_jump_blocks_input))
         && endpoints.active_id() == &endpoint_id
         && endpoints
             .connection(&endpoint_id)
@@ -324,6 +401,13 @@ pub(super) fn begin_endpoint_activation(
         now,
     )
     .and_then(|activation| {
+        if let Some(shell) = state.shell.as_mut() {
+            if let Some(id) = jump_id {
+                shell.start_pane_jump_activation(id);
+            } else {
+                shell.bind_pane_jump_replacement_activation(&endpoint_id);
+            }
+        }
         // Preserve the old transaction if Local fails preflight. After retiring it,
         // all send failures belong to the prepared replacement's rollback path.
         if replace_pending {
@@ -342,6 +426,9 @@ pub(super) fn begin_endpoint_activation(
         ),
         Err(endpoint::ActivationBeginError::Preflight(error)) => {
             if let Some(shell) = state.shell.as_mut() {
+                if let Some(id) = jump_id {
+                    shell.finish_pane_jump_activation(id, false);
+                }
                 shell.receive_endpoint_unavailable(format!(
                     "{}: {error}",
                     shell.endpoint_label(&endpoint_id)
@@ -384,6 +471,22 @@ pub(super) fn complete_endpoint_activation(
     pending: &mut Option<endpoint::PendingEndpointActivation>,
     endpoint_commands: &mut endpoint_commands::EndpointCommands,
 ) -> Result<Option<ClientLoopEvent>, ClientError> {
+    complete_endpoint_activation_with(
+        state,
+        endpoints,
+        pending,
+        endpoint_commands,
+        |state, frame| state.present_frame(frame),
+    )
+}
+
+pub(super) fn complete_endpoint_activation_with(
+    state: &mut ClientState,
+    endpoints: &mut endpoint::EndpointRegistry,
+    pending: &mut Option<endpoint::PendingEndpointActivation>,
+    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    present: impl FnOnce(&mut ClientState, frame_output::ComposedFrame),
+) -> Result<Option<ClientLoopEvent>, ClientError> {
     let sync_endpoint = pending
         .as_ref()
         .and_then(endpoint::PendingEndpointActivation::presentation_sync_endpoint)
@@ -391,19 +494,25 @@ pub(super) fn complete_endpoint_activation(
     if let Some(endpoint_id) = sync_endpoint.as_ref() {
         state.replay_host_theme(endpoints, endpoint_id);
     }
-    let completion = {
+    let (completion, scoped) = {
         let Some(activation) = pending.as_mut() else {
             return Ok(None);
         };
         let Some(shell) = state.shell.as_mut() else {
             return Ok(None);
         };
-        match activation.complete(shell, endpoints) {
-            Ok(completion) => completion,
-            Err(error) => {
+        let guarded = shell.pane_jump_blocks_input();
+        (activation.complete(shell, endpoints), guarded)
+    };
+    let completion = match completion {
+        Ok(completion) => completion,
+        Err(error) => {
+            if scoped {
+                rollback_endpoint_activation(state, endpoints, pending, error, false);
+            } else if let Some(shell) = state.shell.as_mut() {
                 shell.receive_endpoint_unavailable(error);
-                return Ok(None);
             }
+            return Ok(None);
         }
     };
 
@@ -423,7 +532,7 @@ pub(super) fn complete_endpoint_activation(
         };
         state.present_graphics(&cleanup);
         if let Some(frame) = frame {
-            state.present_frame(frame);
+            present(state, frame);
         }
         return Ok(None);
     }
@@ -431,8 +540,16 @@ pub(super) fn complete_endpoint_activation(
         return Ok(None);
     }
 
-    let _ = pending.take();
+    let activation = pending.take().expect("completed activation");
     endpoints.unfreeze_input();
+    if let Some(shell) = state.shell.as_mut() {
+        finish_pane_navigation_activation(
+            shell,
+            &activation,
+            completion == endpoint::ActivationCompletion::Activated,
+        );
+    }
+    drop(activation);
     let successor = match completion {
         endpoint::ActivationCompletion::RestoredSource {
             error,
@@ -453,7 +570,13 @@ pub(super) fn complete_endpoint_activation(
     state.unfreeze_presentation();
     if successor.is_none() {
         let active_endpoint = endpoints.active_id().clone();
-        let cancelled = endpoint_commands.send_next(&active_endpoint, endpoints);
+        let cancelled =
+            endpoint_commands.send_next_with_pane_jump(&active_endpoint, endpoints, |id| {
+                state
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.accepts_pane_jump_command(id))
+            });
         if let Some(shell) = state.shell.as_mut() {
             for request_id in cancelled {
                 shell.cancel_endpoint_request(&request_id);
@@ -469,7 +592,7 @@ pub(super) fn complete_endpoint_activation(
     };
     state.present_graphics(&cleanup);
     if let Some(frame) = frame {
-        state.present_frame(frame);
+        present(state, frame);
     }
     // A Local selection made while reconnecting is newer than this transaction's successor.
     if let Some(intent) = successor.filter(|_| state.deferred_local_activation.is_none()) {
@@ -480,6 +603,22 @@ pub(super) fn complete_endpoint_activation(
         }));
     }
     Ok(None)
+}
+
+fn finish_pane_navigation_activation(
+    shell: &mut shell::ClientShellState,
+    activation: &endpoint::PendingEndpointActivation,
+    activated: bool,
+) {
+    if let Some(id) = activation.pane_jump_id() {
+        shell.finish_pane_jump_activation(id, activated);
+    } else {
+        shell.finish_pane_jump_replacement_activation(
+            activation.target(),
+            activation.focus_target(),
+            activated,
+        );
+    }
 }
 
 pub(super) fn present_endpoint_connection_failure(
@@ -551,11 +690,39 @@ pub(super) fn rollback_endpoint_activation(
     match activation.rollback(endpoints, error.clone(), source_release_rejected) {
         endpoint::ActivationRollback::Pending => state.freeze_presentation(),
         endpoint::ActivationRollback::Unavailable(message) => {
+            if let Some(shell) = state.shell.as_mut() {
+                finish_pane_navigation_activation(shell, activation, false);
+            }
             *pending = None;
             // No endpoint has been proven safe to present. Keep pane input frozen, but render
             // the client-owned unavailable chrome rather than silently swallowing the error.
             present_handoff_unavailable(state, message, None);
         }
+    }
+}
+
+pub(super) fn cancel_unissued_pane_focus(
+    state: &mut ClientState,
+    endpoints: &mut endpoint::EndpointRegistry,
+    pending: &mut Option<endpoint::PendingEndpointActivation>,
+) {
+    let stale = pending
+        .as_ref()
+        .and_then(endpoint::PendingEndpointActivation::unissued_pane_jump)
+        .is_some_and(|(endpoint, target)| {
+            !state
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.pane_focus_target_is_current(endpoint, target))
+        });
+    if stale {
+        rollback_endpoint_activation(
+            state,
+            endpoints,
+            pending,
+            "The pending pane selection was cancelled or changed.".into(),
+            false,
+        );
     }
 }
 
@@ -588,6 +755,11 @@ pub(super) fn handle_endpoint_disconnect(
         match outcome {
             endpoint::ActivationRollback::Pending => {}
             endpoint::ActivationRollback::Unavailable(error) => {
+                if let (Some(shell), Some(activation)) =
+                    (state.shell.as_mut(), pending_activation.as_ref())
+                {
+                    finish_pane_navigation_activation(shell, activation, false);
+                }
                 *pending_activation = None;
                 present_handoff_unavailable(state, error, None);
             }
@@ -600,6 +772,7 @@ pub(super) fn handle_endpoint_disconnect(
             shell.cancel_endpoint_request(&request_id);
         }
         shell.mark_endpoint_disconnected(endpoint_id);
+        shell.pane_jump_target_unavailable(endpoint_id);
         endpoint_was_active.then(|| format!("{} {notice}", shell.endpoint_label(endpoint_id)))
     });
     if let Some(message) = unavailable {
@@ -647,6 +820,11 @@ pub(super) fn handle_endpoint_attention(
                 "endpoint reported attention while activating".into(),
             );
         if let endpoint::ActivationRollback::Unavailable(error) = outcome {
+            if let (Some(shell), Some(activation)) =
+                (state.shell.as_mut(), pending_activation.as_ref())
+            {
+                finish_pane_navigation_activation(shell, activation, false);
+            }
             *pending_activation = None;
             present_handoff_unavailable(state, error, None);
         }
@@ -658,6 +836,7 @@ pub(super) fn handle_endpoint_attention(
             shell.cancel_endpoint_request(&request_id);
         }
         shell.set_endpoint_status(endpoint_id, endpoint::ClientEndpointStatus::Attention);
+        shell.pane_jump_target_unavailable(endpoint_id);
         shell.set_machine_diagnostic(endpoint_id, message.clone());
         endpoint_was_active.then(|| format!("{}: {message}", shell.endpoint_label(endpoint_id)))
     });
@@ -806,7 +985,7 @@ pub(super) fn finish_client_shell_input(
         .as_ref()
         .is_none_or(|shell| shell.endpoint_is_online(endpoints.active_id()))
         && endpoints.active_surface_available();
-    for request in outcome.requests {
+    for mut request in outcome.requests {
         if let ClientMessage::ClientShellHostTheme { update } = &request {
             state.record_host_theme_update(update);
             if let Some(activation) = pending_activation.as_mut() {
@@ -854,10 +1033,40 @@ pub(super) fn finish_client_shell_input(
             // Pane input and non-focus host effects do not cross the frozen handoff boundary.
             continue;
         }
+        if state
+            .shell
+            .as_ref()
+            .is_some_and(|shell| shell.pane_jump_blocks_input())
+        {
+            if let ClientMessage::ClientShellPaneInput { events, .. }
+            | ClientMessage::ClientShellPopupInput { events, .. } = &mut request
+            {
+                events.retain(|event| {
+                    matches!(
+                        event,
+                        crate::protocol::ClientPaneInputEvent::Key {
+                            kind: crate::protocol::ClientKeyKind::Release,
+                            ..
+                        } | crate::protocol::ClientPaneInputEvent::Mouse {
+                            kind: crate::protocol::ClientMouseKind::Up(_),
+                            ..
+                        },
+                    )
+                });
+                if events.is_empty() {
+                    continue;
+                }
+            }
+        }
         write_to_server(endpoints, &request).map_err(ClientError::ConnectionLost)?;
     }
     if let Some(frame) = frame {
-        if pending_activation.is_some() {
+        if pending_activation.is_some()
+            && !state
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.pane_jump_blocks_input())
+        {
             state.present_frame(frame);
         } else {
             state.present_frozen_chrome(frame);

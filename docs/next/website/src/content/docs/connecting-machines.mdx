@@ -69,6 +69,10 @@ Tap a button label or directly below it in the status row. The status row starts
 
 In **Tabs**, scroll past the tab cards for actions on the current pane and tab, such as splitting a pane or renaming a tab. Focus a different pane or select a different tab before reopening **Tabs** to act on it.
 
+When a workspace has multiple panes, **Tabs → Panes** lists all of them, including shells. **Spaces → Info** shows the full workspace name, branch, and machine without switching. On a wide terminal, **+N** in a workspace's status strip opens its pane list.
+
+**Agents → Attention** lists agents waiting for input first, followed by completions you have not seen. It counts only online machines and does not change your Agents view. On a wide terminal, the **!N** badge opens the same scope in Goto. After opening a pane, use **⋯ → Back** to return to the last pane you could type into, even on another machine. While a new jump is in progress, Herdr does not send or replay input intended for that pane.
+
 For keyboard navigation, press `prefix+w`, then use the workspace navigation keys (Up/Down by default) to highlight workspaces across connected machines in sidebar order. Enter activates the highlighted workspace; Esc or the prefix key cancels without switching. Compact and expanded sidebars reveal the highlighted row, including under a collapsed machine. On desktop, navigation wraps at the ends; in a narrow terminal, `prefix+w` opens **Spaces**, where navigation stops at the first or last workspace. Disconnected machines are skipped.
 
 When highlighting a workspace on another machine, press Enter before using other keyboard actions. This prevents pane, tab, workspace, or custom-command shortcuts from acting on the current machine by mistake. Clicking cancels a remote desktop keyboard preview. Expanded sidebars respect each machine's collapsed worktree groups.

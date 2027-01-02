@@ -47,6 +47,97 @@ fn tab_overflow_controls_scroll_the_client_owned_tab_bar() {
 }
 
 #[test]
+fn tab_status_overflow_keeps_active_tab_visible_without_overriding_manual_scroll() {
+    let mut projected = snapshot();
+    projected.tabs = ["code", "docs", "build", "ship"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| ClientShellTab {
+            tab_id: format!("tab_{}", index + 1),
+            workspace_id: "ws_1".into(),
+            number: index + 1,
+            label: label.into(),
+            custom_label: true,
+            zoomed: false,
+            focused: index == 3,
+            agent_status: AgentStatus::Idle,
+        })
+        .collect();
+    projected.focused_tab_id = Some("tab_4".into());
+    projected.workspaces[0].active_tab_id = "tab_4".into();
+    projected.panes[0].tab_id = "tab_4".into();
+
+    let mut config = ClientShellConfig::from_config(&Config::default());
+    config.mobile_width_threshold = 0;
+    config.sidebar_start_collapsed = true;
+    config.sidebar_collapsed_mode = SidebarCollapsedModeConfig::Hidden;
+    config.mouse_capture = true;
+    let mut state = ClientShellState::new(config);
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(surface());
+    state.compose(39, 20).expect("all four tabs fit");
+    assert_eq!(state.hits.tabs.len(), 4);
+    assert!(state.hits.tab_scroll_left.is_empty());
+    assert!(state.hits.tab_scroll_right.is_empty());
+
+    projected.revision = 2;
+    projected.tabs[0].agent_status = AgentStatus::Blocked;
+    let mut updated_surface = surface();
+    updated_surface.projection_revision = projected.revision;
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(updated_surface.clone());
+    let frame = state.compose(39, 20).expect("blocked tab causes overflow");
+    let active_tab_hit = |state: &ClientShellState| {
+        state
+            .hits
+            .tabs
+            .iter()
+            .find_map(|(rect, id)| (id == "tab_4").then_some(*rect))
+    };
+    cell_symbol_position(
+        &frame,
+        active_tab_hit(&state).expect("active tab hit"),
+        "ship",
+    );
+
+    let click_arrow = |state: &mut ClientShellState, arrow: Rect| {
+        assert!(!arrow.is_empty());
+        let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: arrow.x + 1,
+            row: arrow.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(outcome.repaint);
+    };
+    let left = state.hits.tab_scroll_left;
+    click_arrow(&mut state, left);
+    let frame = state.compose(39, 20).expect("manually scrolled left");
+    assert!(active_tab_hit(&state).is_none());
+    let (first_tab, id) = &state.hits.tabs[0];
+    assert_eq!(id, "tab_1");
+    cell_symbol_position(&frame, *first_tab, "code ×");
+
+    projected.revision = 3;
+    projected.tabs[0].agent_status = AgentStatus::Done;
+    updated_surface.projection_revision = projected.revision;
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(updated_surface);
+    let frame = state.compose(39, 20).expect("same-width status repaint");
+    assert!(active_tab_hit(&state).is_none());
+    cell_symbol_position(&frame, state.hits.tabs[0].0, "code ✓");
+
+    let right = state.hits.tab_scroll_right;
+    click_arrow(&mut state, right);
+    let frame = state.compose(39, 20).expect("manually scrolled right");
+    cell_symbol_position(
+        &frame,
+        active_tab_hit(&state).expect("active tab hit"),
+        "ship",
+    );
+}
+
+#[test]
 fn focused_last_overflow_tab_shows_its_full_label() {
     let mut projected = snapshot();
     let labels = [
@@ -142,6 +233,220 @@ fn focused_last_overflow_tab_shows_its_full_label() {
         crate::protocol::color_to_u32(state.config.palette.overlay0),
         "right arrow dims at the useful scroll limit"
     );
+}
+
+#[test]
+fn tab_status_keeps_zoom_and_overflow_hits() {
+    let mut projected = snapshot();
+    projected.tabs[0].label = "idle".into();
+    let template = projected.tabs[0].clone();
+    projected.tabs.extend([
+        ClientShellTab {
+            tab_id: "tab_done".into(),
+            number: 2,
+            label: "finished".into(),
+            agent_status: AgentStatus::Done,
+            focused: false,
+            ..template.clone()
+        },
+        ClientShellTab {
+            tab_id: "tab_waiting".into(),
+            number: 3,
+            label: "review服务-very-long-worktree-tab-with-a-task".into(),
+            zoomed: true,
+            agent_status: AgentStatus::Blocked,
+            focused: true,
+            ..template
+        },
+    ]);
+    projected.focused_tab_id = Some("tab_waiting".into());
+    projected.workspaces[0].active_tab_id = "tab_waiting".into();
+    projected.panes[0].tab_id = "tab_waiting".into();
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+
+    let full = state.compose(160, 20).unwrap();
+    let done = state.hits.tabs[1].0;
+    let (done_symbol, _) = cell_symbol_position(&full, done, "✓");
+    cell_symbol_position(&full, done, "finished ✓");
+    let idle = state.hits.tabs[0].0;
+    assert!(!full.cells[usize::from(idle.x)..usize::from(idle.right())]
+        .iter()
+        .any(|cell| matches!(cell.symbol.as_str(), "×" | "✓")));
+    let event = |kind, column| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind,
+            column,
+            row: done.y,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    let clicked = state.handle_raw_events(vec![
+        event(MouseEventKind::Down(MouseButton::Left), done_symbol),
+        event(MouseEventKind::Up(MouseButton::Left), done_symbol),
+    ]);
+    assert!(matches!(
+        clicked.actions.as_slice(),
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::TabFocus(target)
+                if target.tab_id == "tab_done")
+    ));
+    let moved = state.handle_raw_events(vec![
+        event(MouseEventKind::Down(MouseButton::Left), done_symbol),
+        event(MouseEventKind::Drag(MouseButton::Left), idle.x + 1),
+        event(MouseEventKind::Up(MouseButton::Left), idle.x + 1),
+    ]);
+    assert!(matches!(
+        moved.actions.as_slice(),
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::TabMove(target)
+                if target.tab_id == "tab_done" && target.insert_index == 0)
+    ));
+
+    let clipped = state.compose(70, 20).unwrap();
+    let (waiting, id) = state.hits.tabs.last().unwrap();
+    assert_eq!(id, "tab_waiting");
+    assert_eq!(waiting.right(), state.hits.tab_scroll_right.x);
+    assert_eq!(state.hits.tab_scroll_right.right(), state.hits.new_tab.x);
+    let row = &clipped.cells[..usize::from(clipped.width)];
+    let rendered = row[usize::from(waiting.x)..usize::from(waiting.right())]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(rendered.contains("review"), "{rendered}");
+    assert!(rendered.contains("× Z"), "{rendered}");
+}
+
+#[test]
+fn scrolled_machine_label_is_not_input_owner() {
+    use crate::client::endpoint::{ClientEndpointStatus, ProfileId, SavedSshEndpoint};
+
+    let profile = |id: &str, label: &str| SavedSshEndpoint {
+        id: ProfileId::parse(id).unwrap(),
+        label: label.into(),
+        target: format!("dev@{label}.example"),
+        session: "agents".into(),
+        enabled: true,
+    };
+    let build = profile("0123456789abcdef0123456789abcdef", "Build");
+    let lab = profile("abcdef0123456789abcdef0123456789", "Lab");
+    let build_id = ClientEndpointId::Ssh(build.id.clone());
+    let lab_id = ClientEndpointId::Ssh(lab.id.clone());
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_endpoint_catalog(&[build, lab]);
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    for (id, name) in [(&build_id, "Build"), (&lab_id, "Lab")] {
+        state.set_endpoint_status(id, ClientEndpointStatus::Online);
+        let mut remote = snapshot();
+        remote.boot_id = format!("{name}-boot");
+        let template = remote.workspaces[0].clone();
+        remote.workspaces = (0..5)
+            .map(|index| ClientShellWorkspace {
+                workspace_id: format!("{name}_{index}"),
+                label: format!("checkout-{index}"),
+                focused: false,
+                ..template.clone()
+            })
+            .collect();
+        if id == &build_id {
+            for (index, linked) in [(0, false), (1, true)] {
+                remote.workspaces[index].worktree = Some(ClientShellWorktree {
+                    key: "build-checkouts".into(),
+                    label: "build".into(),
+                    is_linked_worktree: linked,
+                });
+            }
+            remote.workspaces[1].label = "重构工作树-服务Api".into();
+            remote.workspaces[1].active_tab_id = "build_child_tab".into();
+            remote.tabs.push(ClientShellTab {
+                tab_id: "build_child_tab".into(),
+                workspace_id: "Build_1".into(),
+                focused: false,
+                ..remote.tabs[0].clone()
+            });
+            let pane = remote.panes[0].clone();
+            remote.panes = (1..=8)
+                .map(|number| ClientShellPane {
+                    pane_id: format!("build_pane_{number}"),
+                    workspace_id: "Build_1".into(),
+                    tab_id: "build_child_tab".into(),
+                    focused: false,
+                    ..pane.clone()
+                })
+                .collect();
+            remote.agents.push(ClientShellAgent {
+                pane_id: "build_pane_8".into(),
+                workspace_id: "Build_1".into(),
+                tab_id: "build_child_tab".into(),
+                name: None,
+                display_agent: Some("review".into()),
+                agent: None,
+                title: None,
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: AgentStatus::Blocked,
+                state_change_seq: 1,
+                state_labels: Vec::new(),
+                tokens: Vec::new(),
+                focused: false,
+                status_message: None,
+            });
+        }
+        state.set_endpoint_snapshot(id, Box::new(remote));
+    }
+
+    state.compose(106, 20).unwrap();
+    state.workspace_scroll = 2; // The Build header is the third row.
+    let header = state.compose(106, 20).unwrap();
+    let heading_y = state.hits.workspace_body.y - WORKSPACE_HEADER_ROWS;
+    assert!(frame_rows(&header)[usize::from(heading_y)].contains("machines"));
+    state.workspace_scroll = 3; // First visible row now belongs to Build.
+    state.sidebar_width = 18;
+    let scrolled = state.compose(106, 20).unwrap();
+    assert!(frame_rows(&scrolled)[usize::from(heading_y)].contains("Build"));
+    assert_eq!(state.active_endpoint_id, ClientEndpointId::Local);
+    let first = &state.hits.workspaces[0];
+    assert_eq!(first.rect.y, state.hits.workspace_body.y);
+    assert_eq!(first.endpoint_id, build_id);
+    let child = state.hits.workspaces[1].rect;
+    let start = usize::from(child.y) * usize::from(scrolled.width) + usize::from(child.x);
+    assert!(scrolled.cells[start..start + usize::from(child.width)]
+        .iter()
+        .any(|cell| cell.symbol == "务"));
+    let (overflow, target) = &state.hits.workspace_pane_overflow[0];
+    assert!(target.matches(&build_id, "Build_1"));
+    assert_eq!(overflow.y, child.y);
+    assert!(overflow.right() <= state.hits.workspace_scrollbar.x);
+    let click = |kind, row| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind,
+            column: first.rect.x + 3,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    let header_click = [
+        click(MouseEventKind::Down(MouseButton::Left), heading_y),
+        click(MouseEventKind::Up(MouseButton::Left), heading_y),
+    ];
+    let row_click = [
+        click(MouseEventKind::Down(MouseButton::Left), first.rect.y),
+        click(MouseEventKind::Up(MouseButton::Left), first.rect.y),
+    ];
+    assert!(state
+        .handle_raw_events(Vec::from(header_click))
+        .actions
+        .is_empty());
+    assert_eq!(state.active_endpoint_id, ClientEndpointId::Local);
+    assert!(matches!(
+        state.handle_raw_events(Vec::from(row_click)).actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Workspace(workspace_id)),
+        }] if endpoint_id == &build_id && workspace_id == "Build_0"
+    ));
 }
 
 #[test]

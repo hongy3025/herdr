@@ -15,6 +15,7 @@ pub(crate) enum ResolvedTokenKind {
     StateText(String),
     Machine(String),
     Workspace(String),
+    SpaceWorkspace(String),
     Tab(String),
     Pane(String),
     Agent(String),
@@ -30,6 +31,7 @@ impl ResolvedTokenKind {
             Self::StateText(value)
             | Self::Machine(value)
             | Self::Workspace(value)
+            | Self::SpaceWorkspace(value)
             | Self::Tab(value)
             | Self::Pane(value)
             | Self::Agent(value)
@@ -127,7 +129,8 @@ pub(crate) struct SpaceTokenContext<'a> {
     pub(crate) state_text: &'a str,
     pub(crate) ahead_behind: Option<(usize, usize)>,
     pub(crate) tokens: &'a std::collections::HashMap<String, String>,
-    pub(crate) suppress_git_details: bool,
+    pub(crate) show_branch: bool,
+    pub(crate) show_git_status: bool,
 }
 
 pub(crate) fn space_rows(
@@ -147,14 +150,14 @@ pub(crate) fn space_rows(
                         SpaceSidebarToken::StateText => {
                             Some(ResolvedTokenKind::StateText(context.state_text.to_string()))
                         }
-                        SpaceSidebarToken::Workspace => {
-                            Some(ResolvedTokenKind::Workspace(context.workspace.to_string()))
-                        }
-                        SpaceSidebarToken::Branch if !context.suppress_git_details => context
+                        SpaceSidebarToken::Workspace => Some(ResolvedTokenKind::SpaceWorkspace(
+                            context.workspace.to_string(),
+                        )),
+                        SpaceSidebarToken::Branch if context.show_branch => context
                             .branch
                             .map(|branch| ResolvedTokenKind::Branch(branch.to_string())),
                         SpaceSidebarToken::Branch => None,
-                        SpaceSidebarToken::GitStatus if !context.suppress_git_details => context
+                        SpaceSidebarToken::GitStatus if context.show_git_status => context
                             .ahead_behind
                             .filter(|(ahead, behind)| *ahead > 0 || *behind > 0)
                             .map(|(ahead, behind)| ResolvedTokenKind::GitStatus { ahead, behind }),
@@ -331,7 +334,8 @@ rows = [[{ token = "$load", rules = [{ lt = 50, dim = true }] }]]
                     branch: None,
                     state_text: "working",
                     ahead_behind: None,
-                    suppress_git_details: false,
+                    show_branch: true,
+                    show_git_status: true,
                     tokens: &entry.tokens,
                 },
             );
@@ -380,7 +384,8 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     branch: None,
                     state_text: "working",
                     ahead_behind: None,
-                    suppress_git_details: false,
+                    show_branch: true,
+                    show_git_status: true,
                     tokens: &entry.tokens,
                 },
             );
@@ -538,7 +543,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
     }
 
     #[test]
-    fn grouped_children_suppress_all_builtin_git_details() {
+    fn branch_can_show_without_git_status() {
         let config = SpacesSidebarConfig::default();
 
         assert_eq!(
@@ -550,13 +555,19 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     state_text: "idle",
                     ahead_behind: Some((2, 1)),
                     tokens: &std::collections::HashMap::new(),
-                    suppress_git_details: true,
+                    show_branch: true,
+                    show_git_status: false,
                 },
             ),
-            vec![vec![
-                ResolvedToken::unstyled(ResolvedTokenKind::StateIcon),
-                ResolvedToken::unstyled(ResolvedTokenKind::Workspace("feature".into())),
-            ]]
+            vec![
+                vec![
+                    ResolvedToken::unstyled(ResolvedTokenKind::StateIcon),
+                    ResolvedToken::unstyled(ResolvedTokenKind::SpaceWorkspace("feature".into())),
+                ],
+                vec![ResolvedToken::unstyled(ResolvedTokenKind::Branch(
+                    "worktree/feature".into(),
+                ))],
+            ]
         );
     }
 
@@ -577,7 +588,8 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     state_text: "idle",
                     ahead_behind: None,
                     tokens: &tokens,
-                    suppress_git_details: false,
+                    show_branch: true,
+                    show_git_status: true,
                 },
             ),
             vec![vec![ResolvedToken::unstyled(ResolvedTokenKind::Custom(

@@ -34,6 +34,261 @@ fn click_mobile_cell_under_label(
     })])
 }
 
+fn navigation_fixture(status: AgentStatus, sequence: u64) -> ClientShellAgent {
+    ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("review".into()),
+        display_agent: Some("pi".into()),
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: status,
+        state_change_seq: sequence,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+        status_message: None,
+    }
+}
+
+#[test]
+fn sheprd_mobile_attention_preserves_directory_and_tiny_card() {
+    let mut config = ClientShellConfig::from_config(&Config::default());
+    config.mouse_capture = false;
+    let mut state = ClientShellState::new(config);
+    let mut original = snapshot();
+    original.panes[0].focused = false;
+    original.agents = vec![
+        navigation_fixture(AgentStatus::Blocked, 2),
+        ClientShellAgent {
+            pane_id: "absent".into(),
+            name: Some("ghost".into()),
+            display_agent: Some("ghost".into()),
+            ..navigation_fixture(AgentStatus::Blocked, 3)
+        },
+    ];
+    state.set_snapshot(Box::new(original));
+    state.set_pane_surface(surface());
+    let frame = state.compose(44, 20).unwrap();
+    let header = mobile_row(&frame, 0);
+    assert!(header.contains("Agents !1"), "{header}");
+    click_mobile_cell_under_label(&mut state, &header, "Agents", 1);
+    let frame = state.compose(44, 20).unwrap();
+    assert!(frame_rows(&frame).join("\n").contains("ghost"));
+    let title = mobile_row(&frame, 2);
+    click_mobile_cell_under_label(&mut state, &title, "Attention", 2);
+    let frame = state.compose(16, 6).unwrap();
+    let text = frame_rows(&frame).join("\n");
+    assert!(text.contains("× review"), "{text}");
+    assert!(text.contains("@local"), "{text}");
+    assert!(!text.contains("ghost"), "{text}");
+    let click = click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 3), "review", 5);
+    assert!(click.actions.iter().any(|action| matches!(
+        action, ClientShellAction::ActivateEndpoint {
+            endpoint_id: ClientEndpointId::Local,
+            target: Some(ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. }),
+        } if pane_id == "pane_1"
+    )));
+}
+
+#[test]
+fn sheprd_mobile_badge_counts_online_targets_without_moving_hit_slots() {
+    let mut defaults = Config::default();
+    defaults.ui.mobile_width_threshold = 72;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&defaults));
+    let mut projected = snapshot();
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(surface());
+    let empty = state.compose(64, 20).unwrap();
+    let slots = state.hits.mobile_buttons;
+    assert!(!mobile_row(&empty, 0).contains("!"));
+    for (count, label) in [(1, "Agents !1"), (99, "Agents !99"), (100, "Agents !99+")] {
+        let next = projected.panes.len() - 1;
+        for index in next..count {
+            let id = format!("probe_{index}");
+            projected.panes.push(ClientShellPane {
+                pane_id: id.clone(),
+                focused: false,
+                ..projected.panes[0].clone()
+            });
+            projected.agents.push(ClientShellAgent {
+                pane_id: id,
+                ..navigation_fixture(AgentStatus::Blocked, 2)
+            });
+        }
+        state.set_snapshot(Box::new(projected.clone()));
+        let frame = state.compose(64, 20).unwrap();
+        let header = mobile_row(&frame, 0);
+        assert!(header.contains(label), "{header:?}");
+        assert_eq!(slots, state.hits.mobile_buttons);
+    }
+    let basic = state.compose(72, 12).unwrap();
+    assert!(mobile_row(&basic, 1).starts_with("@local"));
+    state.compose(73, 12).unwrap();
+    assert!(state.hits.mobile_buttons.iter().all(|rect| rect.is_empty()));
+}
+
+#[test]
+fn sheprd_mobile_panes_include_shells_and_workspace_info_never_focuses() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.panes.push(ClientShellPane {
+        pane_id: "pane_2".into(),
+        label: Some("logs".into()),
+        focused: false,
+        ..projected.panes[0].clone()
+    });
+    projected.workspaces[0].branch = Some("feature/very-long-branch-name".into());
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let header = mobile_row(&state.compose(44, 20).unwrap(), 0);
+    click_mobile_button(&mut state, &header, "Tabs");
+    let title = mobile_row(&state.compose(44, 20).unwrap(), 2);
+    click_mobile_cell_under_label(&mut state, &title, "Panes", 2);
+    let panes = state.compose(44, 20).unwrap();
+    let logs = frame_rows(&panes)
+        .into_iter()
+        .enumerate()
+        .find(|(_, line)| line.contains("logs"))
+        .expect("ordinary shell in Panes");
+    let jump = click_mobile_cell_under_label(&mut state, &logs.1, "logs", logs.0 as u16);
+    assert!(jump.actions.iter().any(|action| matches!(
+        action, ClientShellAction::ActivateEndpoint {
+            endpoint_id: ClientEndpointId::Local,
+            target: Some(ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. }),
+        } if pane_id == "pane_2"
+    )));
+
+    // Test Info in a separate client: an outstanding jump deliberately fences input.
+    let mut info = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    info.set_snapshot(state.snapshot.clone().unwrap());
+    info.set_pane_surface(surface());
+    let header = mobile_row(&info.compose(44, 20).unwrap(), 0);
+    click_mobile_button(&mut info, &header, "Spaces");
+    let title = mobile_row(&info.compose(44, 20).unwrap(), 2);
+    click_mobile_cell_under_label(&mut info, &title, "Info", 2);
+    let directory = frame_rows(&info.compose(44, 20).unwrap());
+    assert!(!directory.join("\n").contains("+ new workspace"));
+    let (row, label) = directory
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find(|(_, line)| line.contains("client-shell"))
+        .expect("Info workspace");
+    let details = click_mobile_cell_under_label(&mut info, label, "client-shell", row as u16);
+    assert!(details.actions.is_empty());
+    let text = frame_rows(&info.compose(44, 20).unwrap()).join("\n");
+    assert!(text.contains("feature/very-long-branch-name"), "{text}");
+    assert_eq!(info.active_endpoint_id, ClientEndpointId::Local);
+}
+
+#[test]
+fn sheprd_mobile_reflow_keeps_the_first_visible_tab_when_leaving_panes() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    for number in 2..=10 {
+        projected.tabs.push(ClientShellTab {
+            tab_id: format!("tab_{number}"),
+            label: format!("job-{number}"),
+            number,
+            focused: false,
+            ..projected.tabs[0].clone()
+        });
+        projected.panes.push(ClientShellPane {
+            pane_id: format!("pane_{number}"),
+            tab_id: format!("tab_{number}"),
+            focused: false,
+            ..projected.panes[0].clone()
+        });
+    }
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(23, 12).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 0), "Tabs", 1);
+    state.compose(23, 12).unwrap();
+    for _ in 0..4 {
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 9,
+            row: 6,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        state.compose(23, 12).unwrap();
+    }
+    let frame = state.compose(23, 12).unwrap();
+    assert!(mobile_row(&frame, 3).contains("job-4"));
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 2), "Panes", 2);
+    let frame = state.compose(24, 12).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 2), "Tabs", 2);
+    let frame = state.compose(24, 12).unwrap();
+    assert!(mobile_row(&frame, 3).contains("job-4"));
+}
+
+#[test]
+fn sheprd_mobile_info_never_dispatches_workspace_actions() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_2".into(),
+        label: "second".into(),
+        number: 2,
+        focused: false,
+        ..projected.workspaces[0].clone()
+    });
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(44, 20).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 0), "Spaces", 1);
+    let frame = state.compose(44, 20).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 2), "Info", 2);
+    state.compose(44, 20).unwrap();
+    assert!(state.handle_input_bytes(b"\x1b[B\r").actions.is_empty());
+    assert!(!state.mobile_navigation.in_directory());
+    assert_eq!(state.mode, ClientShellMode::Navigate);
+    let frame = state.compose(44, 20).unwrap();
+    assert!(mobile_row(&frame, 2).starts_with(" Info"));
+}
+
+#[test]
+fn sheprd_mobile_overlong_labels_preserve_tab_position_and_pane_identity() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.tabs[0].label = "t".repeat(usize::from(u16::MAX));
+    projected.tabs.push(ClientShellTab {
+        tab_id: "tab_2".into(),
+        label: "second".into(),
+        number: 2,
+        focused: false,
+        ..projected.tabs[0].clone()
+    });
+    projected.panes.push(ClientShellPane {
+        pane_id: "pane_2".into(),
+        tab_id: "tab_2".into(),
+        label: Some(format!("{}-unique", "p".repeat(usize::from(u16::MAX)))),
+        focused: false,
+        ..projected.panes[0].clone()
+    });
+    projected.agents.push(ClientShellAgent {
+        pane_id: "pane_2".into(),
+        tab_id: "tab_2".into(),
+        ..navigation_fixture(AgentStatus::Blocked, 2)
+    });
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(44, 20).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&frame, 0), "Spaces", 1);
+    let spaces = state.compose(44, 20).unwrap();
+    assert!(frame_rows(&spaces).iter().any(|row| row.contains("1/2")));
+    click_mobile_cell_under_label(&mut state, &mobile_row(&spaces, 0), "Tabs", 1);
+    let tabs = state.compose(44, 20).unwrap();
+    click_mobile_cell_under_label(&mut state, &mobile_row(&tabs, 2), "Panes", 2);
+    let panes = state.compose(44, 20).unwrap();
+    assert!(frame_rows(&panes).iter().any(|row| row.contains("-unique")));
+}
+
 #[test]
 fn narrow_menu_buttons_switch_categories_without_exposing_other_rows() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
@@ -275,7 +530,7 @@ fn narrow_menu_keeps_button_order_and_click_targets_when_labels_shrink() {
         {
             assert!(click_mobile_cell_under_label(&mut state, &header, button, 1).repaint);
             let frame = state.compose(width, 20).unwrap();
-            assert_eq!(mobile_row(&frame, 2).trim(), title);
+            assert_eq!(mobile_row(&frame, 2).split_whitespace().next(), Some(title));
         }
     }
 }

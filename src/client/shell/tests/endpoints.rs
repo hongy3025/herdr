@@ -264,7 +264,7 @@ fn system_notification_clicks_keep_endpoint_and_boot_identity() {
         if endpoint_id == remote {
             assert!(
                 matches!(&outcome.actions[..], [ClientShellAction::ActivateEndpoint {
-                endpoint_id: id, target: Some(ClientEndpointFocusTarget::Notification { pane_id, boot_id }),
+                endpoint_id: id, target: Some(ClientEndpointFocusTarget::PaneAtBoot { pane_id, boot_id, jump_id: None }),
             }] if id == &remote && pane_id == "pane_1" && boot_id == "remote-boot")
             );
         }
@@ -1415,7 +1415,7 @@ fn expanded_machine_sidebar_applies_space_row_gap_within_each_machine() {
     );
 
     state.workspace_scroll = usize::MAX;
-    state.compose(100, 18).expect("scrolled endpoint frame");
+    state.compose(100, 20).expect("scrolled endpoint frame");
     let metrics = state
         .hits
         .workspace_scroll_metrics
@@ -2479,11 +2479,18 @@ fn disconnected_active_endpoint_freezes_surface_and_marks_cached_ui_stale() {
     assert!(state.hits.panes.is_empty());
     assert!(frame.cursor.is_none());
     let buffer = frame.to_ratatui_buffer().expect("frame should reconstruct");
-    let stale_icon = buffer
-        .content()
+    let remote_row = state
+        .hits
+        .endpoint_agents
         .iter()
+        .find(|(_, endpoint, _)| endpoint == &endpoint_id)
+        .map(|(rect, _, _)| *rect)
+        .expect("cached remote agent row");
+    let stale_icon = (remote_row.top()..remote_row.bottom())
+        .flat_map(|y| (remote_row.left()..remote_row.right()).map(move |x| (x, y)))
+        .filter_map(|position| buffer.cell(position))
         .find(|cell| cell.symbol() == "×")
-        .expect("stale blocked icon");
+        .expect("stale blocked icon in cached agent row");
     assert_eq!(stale_icon.fg, state.config.palette.overlay0);
 }
 
@@ -2576,6 +2583,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         ClientNavigatorTarget::Machine { .. } => row.depth == 0 && row.status.is_none(),
         ClientNavigatorTarget::Workspace { .. } => row.depth == 1 && row.status.is_none(),
         ClientNavigatorTarget::Pane { .. } => row.depth == 2 && row.status.is_some(),
+        ClientNavigatorTarget::ScopedPane(_) => false,
     }));
     assert_eq!(rows.iter().filter(|row| row.current).count(), 1);
 
@@ -2585,6 +2593,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
             ClientNavigatorTarget::Machine { .. } => " ",
             ClientNavigatorTarget::Workspace { .. } => "   ",
             ClientNavigatorTarget::Pane { .. } => "   └─ ",
+            ClientNavigatorTarget::ScopedPane(_) => panic!("directory must not use scoped targets"),
         };
         let prefix = frame.cells[rect.y as usize * frame.width as usize + rect.x as usize..]
             .iter()
@@ -2623,7 +2632,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
     assert!(rows.iter().all(|row| match row.target {
         ClientNavigatorTarget::Workspace { .. } => row.depth == 0,
         ClientNavigatorTarget::Pane { .. } => row.depth == 1,
-        ClientNavigatorTarget::Machine { .. } => false,
+        ClientNavigatorTarget::Machine { .. } | ClientNavigatorTarget::ScopedPane(_) => false,
     }));
 }
 
@@ -2663,6 +2672,7 @@ fn navigator_keeps_saved_machine_visible_before_metadata_arrives() {
             endpoint_id: target,
             ..
         } => target == &endpoint_id,
+        ClientNavigatorTarget::ScopedPane(choice) => choice.key.endpoint_id == endpoint_id,
     }));
 }
 

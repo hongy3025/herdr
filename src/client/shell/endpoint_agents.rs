@@ -61,6 +61,7 @@ pub(super) fn render_expanded(
         area,
         agent_view_label,
         config,
+        super::attention::attention_total(endpoints),
         hits,
     ) {
         return;

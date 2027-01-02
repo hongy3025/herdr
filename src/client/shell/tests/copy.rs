@@ -1310,6 +1310,324 @@ fn navigator_keeps_empty_workspaces_searchable_without_status_filters() {
 }
 
 #[test]
+fn scoped_panes_include_non_agent_shells_at_compact_boundary() {
+    let mut projected = snapshot();
+    let mut pane = projected.panes[0].clone();
+    pane.pane_id = "pane_shell".into();
+    pane.label = Some("shell".into());
+    pane.focused = false;
+    projected.panes.push(pane);
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    let preview = goto_key(&mut state, KeyCode::Char('p'));
+    assert!(preview.actions.is_empty());
+    state.compose(16, 6).expect("compact Goto");
+    assert!(!state.hits.navigator_rows.is_empty());
+
+    goto_key(&mut state, KeyCode::Down);
+    state.compose(15, 5).expect("below compact boundary");
+    assert!(state.hits.navigator_rows.is_empty());
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+
+    state.compose(16, 6).expect("back at compact boundary");
+    let outcome = goto_key(&mut state, KeyCode::Enter);
+    assert_goto_jump(&outcome, "pane_shell");
+}
+
+#[test]
+fn scoped_panes_with_duplicate_short_identity_require_open_confirmation() {
+    let mut projected = snapshot();
+    projected.focused_pane_id = Some("one_abcd".into());
+    projected.panes[0].focused = false;
+    for id in ["one_abcd", "two_abcd"] {
+        let mut pane = projected.panes[0].clone();
+        pane.pane_id = id.into();
+        pane.label = Some("same shell".into());
+        pane.focused = id == "one_abcd";
+        projected.panes.push(pane);
+    }
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    let mut surface = surface();
+    surface.panes[0].pane_id = "one_abcd".into();
+    state.set_pane_surface(surface);
+    state.open_navigator_overlay();
+    goto_key(&mut state, KeyCode::Char('p'));
+    state.compose(16, 6).expect("compressed selected pane");
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+
+    let frame = state
+        .compose(106, 20)
+        .expect("full pane identity on resize");
+    let text = frame
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(text.contains("Workspace: client-shell (ws_1)"));
+    assert!(text.contains("Pane: same shell (one_abcd)"));
+    assert!(!text.contains("two_abcd"));
+
+    let outcome = goto_key(&mut state, KeyCode::Enter);
+    assert_goto_jump(&outcome, "one_abcd");
+}
+
+#[test]
+fn scoped_panes_confirm_the_identity_that_was_painted() {
+    let mut remote = snapshot();
+    remote.panes[0].pane_id = "one_abcd".into();
+    remote.panes[0].label = Some("same shell".into());
+    remote.focused_pane_id = Some("one_abcd".into());
+    let mut sibling = remote.panes[0].clone();
+    sibling.pane_id = "two_abcd".into();
+    sibling.focused = false;
+    remote.panes.push(sibling);
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let endpoint = SavedSshEndpoint::new("Build", "dev@example.invalid", "test").unwrap();
+    let id = ClientEndpointId::Ssh(endpoint.id.clone());
+    state.set_endpoint_catalog(&[endpoint]);
+    state.set_endpoint_status(&id, ClientEndpointStatus::Online);
+    state.set_endpoint_snapshot(&id, Box::new(remote.clone()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.open_workspace_panes(&id, "ws_1");
+    state.compose(16, 6).expect("ambiguous remote panes");
+    let hit = state.hits.navigator_rows[0].0;
+
+    remote.revision += 1;
+    remote.panes[1].label = Some("other terminal".into());
+    state.set_endpoint_snapshot(&id, Box::new(remote));
+    assert!(goto_click(&mut state, hit).actions.is_empty());
+    let frame = state
+        .compose(106, 20)
+        .expect("confirmation of painted identity");
+    let text = frame
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(text.contains("Pane: same shell (one_abcd)"));
+}
+
+#[test]
+fn constrained_directory_opens_only_a_painted_row() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    state.compose(16, 6).expect("compact Goto");
+
+    // Composition can leave only one or two contiguous unobscured rows above notices.
+    for height in [1, 2] {
+        let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_ref() else {
+            panic!("Goto dismissed without selecting a visible candidate");
+        };
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 16, 6));
+        let rendered = render::render_navigator_overlay(
+            &mut buffer,
+            navigator,
+            &state.endpoints,
+            &state.active_endpoint_id,
+            Rect::new(0, 2, 16, height),
+            &state.config.palette,
+        )
+        .expect("constrained Goto");
+        state.hits.navigator_popup = rendered.navigator_popup;
+        state.hits.navigator_constrained = rendered.navigator_constrained;
+        state.hits.navigator_rows = rendered.navigator_rows;
+        let outcome = goto_key(&mut state, KeyCode::Enter);
+        if height == 1 {
+            assert!(outcome.actions.is_empty());
+        } else {
+            assert!(matches!(
+                outcome.actions.as_slice(),
+                [ClientShellAction::Endpoint { request, .. }]
+                if matches!(&request.method, crate::api::schema::Method::PaneFocus(target) if target.pane_id == "pane_1")
+            ));
+        }
+    }
+}
+
+#[test]
+fn scoped_panes_stale_enter_and_click_never_retarget() {
+    let mut projected = snapshot();
+    let mut survivor = projected.panes[0].clone();
+    survivor.pane_id = "pane_survivor".into();
+    survivor.label = Some("survivor".into());
+    survivor.focused = false;
+    projected.panes.push(survivor);
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    goto_key(&mut state, KeyCode::Char('p'));
+    state.compose(106, 20).expect("Goto before removal");
+    let (stale_hit, _) = state.hits.navigator_rows[0].clone();
+    projected.revision += 1;
+    projected.panes.remove(0);
+    projected.focused_pane_id = Some("pane_survivor".into());
+    state.set_snapshot(Box::new(projected));
+    assert!(goto_click(&mut state, stale_hit).actions.is_empty());
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+    assert!(matches!(
+        state.overlay,
+        Some(ClientShellOverlay::Navigator(_))
+    ));
+
+    let mut surface = surface();
+    surface.projection_revision = 2;
+    surface.panes[0].pane_id = "pane_survivor".into();
+    state.set_pane_surface(surface);
+    let frame = state.compose(106, 20).expect("Goto after removal");
+    let text = frame
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(text.contains("Selection changed"));
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+    goto_key(&mut state, KeyCode::Down);
+    state
+        .compose(106, 20)
+        .expect("explicitly selected survivor");
+    assert_goto_jump(&goto_key(&mut state, KeyCode::Enter), "pane_survivor");
+}
+
+#[test]
+fn back_navigator_without_history_does_not_open_current_pane() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    assert!(goto_key(&mut state, KeyCode::Char('r')).actions.is_empty());
+    let frame = state.compose(106, 20).expect("Back without history");
+    let text = frame
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(text.contains("No previous pane"));
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+    goto_key(&mut state, KeyCode::Esc);
+    assert!(state.overlay.is_none());
+}
+
+#[test]
+fn workspace_info_is_read_only_and_returns_to_goto_selection() {
+    let mut projected = snapshot();
+    projected.workspaces[0].branch = Some("feature/long-lived-worktree-navigation".into());
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    state.compose(106, 22).expect("directory");
+    let info = state
+        .hits
+        .navigator_controls
+        .iter()
+        .find_map(|(rect, control)| {
+            matches!(
+                control,
+                super::super::navigation_details::NavigatorControl::Info(_)
+            )
+            .then_some(*rect)
+        })
+        .expect("clickable Info");
+    assert!(goto_click(&mut state, info).actions.is_empty());
+    let frame = state.compose(106, 22).expect("workspace identity");
+    let text = frame
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect::<String>();
+    assert!(text.contains("feature/long-lived-worktree-navigation"));
+    assert!(text.contains("ws_1"));
+    assert!(goto_key(&mut state, KeyCode::Enter).actions.is_empty());
+    goto_key(&mut state, KeyCode::Esc);
+    state.compose(106, 22).expect("back to directory");
+    assert!(state.hits.navigator_rows.iter().any(|(_, target)| matches!(
+        target,
+        ClientNavigatorTarget::Pane { pane_id, .. } if pane_id == "pane_1"
+    )));
+}
+
+#[test]
+fn attention_navigator_keeps_search_keys() {
+    let mut projected = snapshot();
+    projected.agents.push(ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("review".into()),
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Blocked,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+        status_message: None,
+    });
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state.open_navigator_overlay();
+    assert!(goto_key(&mut state, KeyCode::Char('n')).actions.is_empty());
+    state.compose(106, 20).expect("attention");
+    assert!(matches!(
+        state.hits.navigator_rows.as_slice(),
+        [(_, ClientNavigatorTarget::ScopedPane(choice))] if choice.key.pane_id == "pane_1"
+    ));
+    for ch in "/nprv".chars() {
+        assert!(goto_key(&mut state, KeyCode::Char(ch)).actions.is_empty());
+    }
+    let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_ref() else {
+        panic!("navigator");
+    };
+    assert_eq!(navigator.query.as_str(), "nprv");
+    assert!(matches!(
+        navigator.scope,
+        super::super::aggregate_navigation::NavigatorScope::Directory
+    ));
+}
+
+fn goto_key(state: &mut ClientShellState, code: KeyCode) -> ClientShellInput {
+    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        code,
+        KeyModifiers::empty(),
+    ))])
+}
+
+fn assert_goto_jump(outcome: &ClientShellInput, expected_pane: &str) {
+    assert!(matches!(
+        outcome.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id: ClientEndpointId::Local,
+            target: Some(ClientEndpointFocusTarget::PaneAtBoot {
+                pane_id,
+                jump_id: Some(_),
+                ..
+            }),
+        }] if pane_id == expected_pane
+    ));
+}
+
+fn goto_click(state: &mut ClientShellState, rect: Rect) -> ClientShellInput {
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::empty(),
+    })])
+}
+
+#[test]
 fn navigator_horizontal_arrows_jump_sections_but_edit_the_search_cursor() {
     let mut projected = snapshot();
     projected.panes[0].label = Some("needle-first".into());

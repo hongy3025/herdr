@@ -7,15 +7,13 @@ pub(super) fn focus_result_matches(
 ) -> bool {
     match (focus, result) {
         (
-            Some(crate::client::shell::ClientEndpointFocusTarget::Pane(expected)),
-            crate::api::schema::ResponseResult::PaneInfo { pane },
-        ) => pane.focused && &pane.pane_id == expected,
-        #[cfg(windows)]
-        (
-            Some(crate::client::shell::ClientEndpointFocusTarget::Notification {
-                pane_id: expected,
-                ..
-            }),
+            Some(
+                crate::client::shell::ClientEndpointFocusTarget::Pane(expected)
+                | crate::client::shell::ClientEndpointFocusTarget::PaneAtBoot {
+                    pane_id: expected,
+                    ..
+                },
+            ),
             crate::api::schema::ResponseResult::PaneInfo { pane },
         ) => pane.focused && &pane.pane_id == expected,
         (
@@ -173,28 +171,20 @@ pub(super) fn focus_request(
     request_id: String,
     focus: &crate::client::shell::ClientEndpointFocusTarget,
 ) -> std::io::Result<crate::protocol::ClientMessage> {
+    if !focus.matches_boot(boot_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pane focus target restarted",
+        ));
+    }
     let method = match focus {
-        #[cfg(windows)]
-        crate::client::shell::ClientEndpointFocusTarget::Notification {
-            pane_id,
-            boot_id: expected,
-        } => {
-            if boot_id != expected {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "notification target restarted",
-                ));
-            }
-            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
-                pane_id: pane_id.clone(),
-            })
-        }
         crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id) => {
             crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
                 workspace_id: workspace_id.clone(),
             })
         }
-        crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id) => {
+        crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id)
+        | crate::client::shell::ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. } => {
             crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
                 pane_id: pane_id.clone(),
             })

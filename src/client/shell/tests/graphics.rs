@@ -278,6 +278,8 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             selected: None,
             scroll: 0,
             filter: None,
+            scope: super::super::aggregate_navigation::NavigatorScope::Directory,
+            details: None,
         }),
         ClientShellOverlay::WorktreeCreate(ClientWorktreeCreateOverlay {
             source_workspace_id: "ws_1".into(),
@@ -331,6 +333,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
         state.compose(106, 40).unwrap();
         let layout = state.layout(106, 40);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 106, 40));
+        let frame_rect = buffer.area;
         let snapshot = state.snapshot.as_deref().unwrap();
         let rendered = match &overlay {
             ClientShellOverlay::ContextMenu(menu) => {
@@ -349,6 +352,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 snapshot,
                 &state.endpoints,
                 &state.active_endpoint_id,
+                frame_rect,
                 &state.config.keybinds,
                 &state.config.palette,
             ),

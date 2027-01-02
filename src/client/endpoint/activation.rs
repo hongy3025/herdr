@@ -200,6 +200,43 @@ impl PendingEndpointActivation {
         &self.target.endpoint_id
     }
 
+    pub(crate) fn pane_jump_id(&self) -> Option<u64> {
+        self.focus.as_ref().and_then(|target| target.pane_jump_id())
+    }
+
+    pub(crate) fn focus_target(&self) -> Option<&crate::client::shell::ClientEndpointFocusTarget> {
+        self.focus.as_ref()
+    }
+
+    pub(crate) fn unissued_pane_jump(
+        &self,
+    ) -> Option<(
+        &ClientEndpointId,
+        &crate::client::shell::ClientEndpointFocusTarget,
+    )> {
+        let focus = self.focus.as_ref()?;
+        focus.pane_jump_id()?;
+        let unissued = match &self.phase {
+            ActivationPhase::ReleasingSource { .. } => true,
+            ActivationPhase::ActivatingTarget {
+                focus_request_target,
+                focus_acknowledged,
+                ..
+            } => !*focus_acknowledged && focus_request_target.as_ref() != Some(focus),
+            _ => false,
+        };
+        unissued.then_some((&self.target.endpoint_id, focus))
+    }
+
+    pub(crate) fn allows_live_projection(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        generation: u64,
+    ) -> bool {
+        matches!(&self.phase, ActivationPhase::AwaitingPresentationEffects { lease, .. }
+            if &lease.endpoint_id == endpoint_id && lease.generation == generation)
+    }
+
     fn geometry(&self) -> crate::protocol::ClientSurfaceSize {
         resize_geometry(&self.resize).expect("activation resize was validated before construction")
     }
@@ -226,6 +263,15 @@ impl PendingEndpointActivation {
                 self.phase,
                 ActivationPhase::ReleasingSource { .. } | ActivationPhase::ActivatingTarget { .. }
             )
+    }
+
+    pub(crate) fn retarget_lease_is_current(
+        &self,
+        endpoints: &EndpointRegistry,
+        focus: Option<&crate::client::shell::ClientEndpointFocusTarget>,
+    ) -> bool {
+        endpoints.accepts(&self.target.endpoint_id, self.target.generation)
+            && focus.is_none_or(|target| target.matches_boot(&self.target.boot_id))
     }
 
     /// Replace an in-flight handoff with the latest endpoint-qualified intent. The current
@@ -359,6 +405,29 @@ impl PendingEndpointActivation {
         if !self.accepts_response(endpoint_id, generation, boot_id, request_id) {
             return SurfaceActivationProgress::Stale;
         }
+        if let ActivationPhase::ActivatingTarget {
+            focus_request_id,
+            focus_request_target,
+            focus_acknowledged,
+            ..
+        } = &mut self.phase
+        {
+            if focus_request_id.as_deref() == Some(request_id)
+                && *focus_request_target != self.focus
+            {
+                // A superseded focus (including a rejection) cannot roll back a newer choice.
+                *focus_request_id = None;
+                *focus_request_target = None;
+                *focus_acknowledged = false;
+                return match self.send_latest_focus(endpoints) {
+                    Ok(()) => self.progress(),
+                    Err(message) => SurfaceActivationProgress::Rejected {
+                        message,
+                        source_release_rejected: false,
+                    },
+                };
+            }
+        }
         let result = match decode_endpoint_response(request_id, data) {
             Ok(result) => result,
             Err(error) => {
@@ -410,11 +479,7 @@ impl PendingEndpointActivation {
                 focus_acknowledged,
                 ..
             } if focus_request_id.as_deref() == Some(request_id) => {
-                let requested = focus_request_target.clone();
-                let Some(requested) = requested else {
-                    return SurfaceActivationProgress::Stale;
-                };
-                if !focus_result_matches(Some(&requested), &result) {
+                if !focus_result_matches(focus_request_target.as_ref(), &result) {
                     return SurfaceActivationProgress::Rejected {
                         message: "endpoint focus returned an unexpected result".into(),
                         source_release_rejected: false,
@@ -422,16 +487,6 @@ impl PendingEndpointActivation {
                 }
                 *focus_request_id = None;
                 *focus_request_target = None;
-                if self.focus != Some(requested) {
-                    *focus_acknowledged = false;
-                    if let Err(message) = self.send_latest_focus(endpoints) {
-                        return SurfaceActivationProgress::Rejected {
-                            message,
-                            source_release_rejected: false,
-                        };
-                    }
-                    return self.progress();
-                }
                 *focus_acknowledged = true;
                 self.progress()
             }
@@ -592,8 +647,9 @@ impl PendingEndpointActivation {
         focus: Option<crate::client::shell::ClientEndpointFocusTarget>,
         endpoints: &mut EndpointRegistry,
     ) -> Result<(), String> {
-        #[cfg(windows)]
-        if matches!(&focus, Some(crate::client::shell::ClientEndpointFocusTarget::Notification { boot_id, .. }) if boot_id != &self.target.boot_id)
+        if focus
+            .as_ref()
+            .is_some_and(|target| !target.matches_boot(&self.target.boot_id))
         {
             return Ok(());
         }
@@ -983,6 +1039,9 @@ impl PendingEndpointActivation {
         endpoints: &mut EndpointRegistry,
         resize: crate::protocol::ClientMessage,
     ) -> Result<(), String> {
+        if !endpoints.accepts(&self.target.endpoint_id, self.target.generation) {
+            return Err("target endpoint connection changed before activation".into());
+        }
         let request_id = format!("client-shell-surface:{}:on", self.epoch);
         self.deadline = Instant::now() + ACTIVATION_TIMEOUT;
         // A transport may fail after writing any baseline or surface message. Enter the target
@@ -1115,6 +1174,9 @@ impl PendingEndpointActivation {
         ) {
             return Ok(());
         }
+        if !endpoints.accepts(&self.target.endpoint_id, self.target.generation) {
+            return Err("target endpoint connection changed before focus".into());
+        }
         let request_id = self
             .next_focus_request_id()
             .expect("desired focus creates a request id");
@@ -1189,17 +1251,17 @@ impl PendingEndpointActivation {
             _ => return false,
         };
         match &self.focus {
-            #[cfg(windows)]
-            Some(crate::client::shell::ClientEndpointFocusTarget::Notification {
-                pane_id, ..
-            }) => {
-                evidence.focused_pane_id.as_deref() == Some(pane_id)
-                    && surface
-                        .panes
-                        .iter()
-                        .any(|pane| pane.focused && &pane.pane_id == pane_id)
-            }
-            Some(crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id)) => {
+            // Scoped navigation keeps its own input guard after host-effects synchronization.
+            // A coherent actual position must be available to accept rather than rolling the
+            // machine back merely because its shared focus moved after the RPC.
+            Some(crate::client::shell::ClientEndpointFocusTarget::PaneAtBoot {
+                jump_id: Some(_),
+                ..
+            }) => true,
+            Some(
+                crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id)
+                | crate::client::shell::ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. },
+            ) => {
                 evidence.focused_pane_id.as_deref() == Some(pane_id)
                     && surface
                         .panes

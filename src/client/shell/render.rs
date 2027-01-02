@@ -9,9 +9,12 @@ mod tabs;
 
 pub(super) use super::agent_sidebar::{ordered_agent_pane_ids, render_agent_panel};
 pub(super) use super::aggregate_navigation::navigator_rows as client_navigator_rows;
-pub(super) use overlays::{render_client_overlay, render_context_menu, render_global_menu};
+pub(super) use overlays::{
+    render_client_overlay, render_context_menu, render_global_menu, render_navigator_overlay,
+    OverlayRender,
+};
 pub(super) use sidebar::{render_collapsed_sidebar, render_sidebar, workspace_entries};
-pub(super) use tabs::{render_tab_bar, tab_bar_status_width};
+pub(super) use tabs::{render_tab_bar, tab_bar_status_width, tab_status_changes_width};
 
 pub(in crate::client::shell) fn render_sidebar_background(
     buffer: &mut Buffer,
@@ -273,6 +276,7 @@ pub(super) fn render_shell(
             config,
             mobile_menu,
             super::mobile::mobile_machine_name(state.active_endpoint_id, endpoint_label),
+            super::attention::attention_total(state.endpoints),
             &mut hits,
         );
     }
@@ -335,6 +339,8 @@ pub(super) fn render_shell(
         hits.workspace_scrollbar = Rect::default();
         hits.agent_scrollbar = Rect::default();
         hits.agent_sort_toggle = Rect::default();
+        hits.attention_button = Rect::default();
+        hits.workspace_pane_overflow.clear();
         hits.new_workspace = Rect::default();
         hits.machines.clear();
         hits.workspaces.clear();

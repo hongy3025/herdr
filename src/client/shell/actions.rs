@@ -151,6 +151,7 @@ impl ClientShellState {
                 if action == crate::input::KeybindAction::WorkspacePicker {
                     self.pending_workspace_highlight = None;
                     self.mobile_menu = ClientMobileMenu::Spaces;
+                    self.mobile_navigation = Default::default();
                     self.mobile_switcher_scroll = 0;
                     self.reveal_mobile_workspace = true;
                     self.mode = ClientShellMode::Navigate;
@@ -407,19 +408,39 @@ impl ClientShellState {
         };
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
-        let request_id = format!("client-shell:{request_id}");
+        let pane_jump = matches!(&kind, PendingEndpointKind::PaneJump);
+        let request_id = if pane_jump {
+            format!(
+                "{}{request_id}",
+                crate::client::endpoint_commands::PANE_JUMP_REQUEST_PREFIX
+            )
+        } else {
+            format!("client-shell:{request_id}")
+        };
+        let boot_id = snapshot.boot_id.clone();
         self.pending_requests.insert(
             request_id.clone(),
             PendingEndpointRequest {
-                boot_id: snapshot.boot_id.clone(),
+                boot_id: boot_id.clone(),
                 method_name,
                 confirmation_workspace_id,
                 kind,
             },
         );
+        if pane_jump {
+            self.bind_pane_jump_command(
+                request_id.clone(),
+                matches!(
+                    &method,
+                    crate::api::schema::Method::ClientShellSurfaceSet(_)
+                ),
+            );
+        } else if changes_focus {
+            outcome.repaint |= self.bind_pane_jump_replacement_request(&request_id);
+        }
         outcome.actions.push(ClientShellAction::Endpoint {
             endpoint_id: self.active_endpoint_id.clone(),
-            boot_id: snapshot.boot_id.clone(),
+            boot_id,
             request: Box::new(crate::api::schema::Request {
                 id: request_id,
                 method,
@@ -450,10 +471,10 @@ impl ClientShellState {
         &mut self,
         target: ClientEndpointFocusTarget,
     ) -> Vec<ClientShellAction> {
-        #[cfg(windows)]
-        if !self.notification_target_is_current(&self.active_endpoint_id, &target) {
+        if !self.pane_focus_target_is_current(&self.active_endpoint_id, &target) {
             return Vec::new();
         }
+        let jump_id = target.pane_jump_id();
         let method = match target {
             ClientEndpointFocusTarget::Workspace(workspace_id) => {
                 crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
@@ -463,16 +484,23 @@ impl ClientShellState {
             ClientEndpointFocusTarget::Tab(tab_id) => {
                 crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
             }
-            ClientEndpointFocusTarget::Pane(pane_id) => {
-                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
-            }
-            #[cfg(windows)]
-            ClientEndpointFocusTarget::Notification { pane_id, .. } => {
+            ClientEndpointFocusTarget::Pane(pane_id)
+            | ClientEndpointFocusTarget::PaneAtBoot { pane_id, .. } => {
                 crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
             }
         };
         let mut outcome = ClientShellInput::default();
-        self.push_endpoint_method(method, &mut outcome);
+        if let Some(jump_id) = jump_id {
+            if !self.push_endpoint_method_with_kind(
+                method,
+                PendingEndpointKind::PaneJump,
+                &mut outcome,
+            ) {
+                self.finish_pane_jump_activation(jump_id, false);
+            }
+        } else {
+            self.push_endpoint_method(method, &mut outcome);
+        }
         outcome.actions
     }
 
@@ -506,6 +534,13 @@ impl ClientShellState {
         let Some(pending) = self.pending_requests.remove(request_id) else {
             return (false, Vec::new());
         };
+        if matches!(&pending.kind, PendingEndpointKind::PaneJump) {
+            return (
+                pending.boot_id == boot_id
+                    && self.pane_jump_command_result(request_id, boot_id, &result),
+                Vec::new(),
+            );
+        }
         if pending.boot_id != boot_id
             || self
                 .snapshot
@@ -514,6 +549,7 @@ impl ClientShellState {
         {
             return (false, Vec::new());
         }
+        self.pane_jump_replacement_result(request_id, &result);
         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
             return self.complete_link_hover(target, result);
         }
@@ -569,6 +605,7 @@ impl ClientShellState {
         }
         match pending.kind {
             PendingEndpointKind::Generic => {}
+            PendingEndpointKind::PaneJump => unreachable!("handled above"),
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
             PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {
                 return match result {

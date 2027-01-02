@@ -17,6 +17,51 @@ pub(super) struct PendingWorkspaceHighlight {
 }
 
 impl WorkspaceNavigationTarget {
+    pub(super) fn for_snapshot(
+        endpoint_id: &ClientEndpointId,
+        snapshot: &ClientShellSnapshot,
+        generation: Option<u64>,
+        workspace_id: &str,
+    ) -> Self {
+        Self {
+            endpoint_id: endpoint_id.clone(),
+            workspace_id: workspace_id.to_owned(),
+            boot_id: snapshot.boot_id.clone(),
+            generation,
+        }
+    }
+
+    pub(super) fn from_endpoint(
+        endpoint: &ClientShellEndpoint,
+        workspace_id: &str,
+    ) -> Option<Self> {
+        let snapshot = endpoint.snapshot.as_deref()?;
+        snapshot
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.workspace_id == workspace_id)
+            .then(|| {
+                Self::for_snapshot(
+                    &endpoint.endpoint_id,
+                    snapshot,
+                    endpoint.snapshot_generation,
+                    workspace_id,
+                )
+            })
+    }
+
+    pub(super) fn matches_snapshot(&self, endpoint: &ClientShellEndpoint) -> bool {
+        endpoint.endpoint_id == self.endpoint_id
+            && endpoint.snapshot_generation == self.generation
+            && endpoint.snapshot.as_deref().is_some_and(|snapshot| {
+                snapshot.boot_id == self.boot_id
+                    && snapshot
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.workspace_id == self.workspace_id)
+            })
+    }
+
     pub(super) fn matches(&self, endpoint_id: &ClientEndpointId, workspace_id: &str) -> bool {
         &self.endpoint_id == endpoint_id && self.workspace_id == workspace_id
     }
@@ -61,13 +106,7 @@ impl ClientShellState {
             .endpoints
             .iter()
             .find(|entry| &entry.endpoint_id == endpoint_id)?;
-        let snapshot = endpoint.snapshot.as_deref()?;
-        Some(WorkspaceNavigationTarget {
-            endpoint_id: endpoint_id.clone(),
-            workspace_id: workspace_id.to_owned(),
-            boot_id: snapshot.boot_id.clone(),
-            generation: endpoint.snapshot_generation,
-        })
+        WorkspaceNavigationTarget::from_endpoint(endpoint, workspace_id)
     }
 
     pub(super) fn focused_navigation_target(&self) -> Option<WorkspaceNavigationTarget> {
@@ -77,16 +116,7 @@ impl ClientShellState {
 
     pub(super) fn navigation_target_valid(&self, target: &WorkspaceNavigationTarget) -> bool {
         self.endpoints.iter().any(|endpoint| {
-            endpoint.endpoint_id == target.endpoint_id
-                && endpoint.status == ClientEndpointStatus::Online
-                && endpoint.snapshot_generation == target.generation
-                && endpoint.snapshot.as_deref().is_some_and(|snapshot| {
-                    snapshot.boot_id == target.boot_id
-                        && snapshot
-                            .workspaces
-                            .iter()
-                            .any(|workspace| workspace.workspace_id == target.workspace_id)
-                })
+            endpoint.status == ClientEndpointStatus::Online && target.matches_snapshot(endpoint)
         })
     }
 

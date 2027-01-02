@@ -9,7 +9,8 @@ use crate::protocol::ClientMessage;
 use super::endpoint::{ClientEndpointId, EndpointRegistry, EndpointSendOutcome};
 use super::shell::ClientShellEndpointError;
 
-const ENDPOINT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const ENDPOINT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const PANE_JUMP_REQUEST_PREFIX: &str = "client-shell-pane-jump:";
 const MAX_RETIRED_REQUESTS_PER_ENDPOINT: usize = 128;
 
 struct QueuedCommand {
@@ -87,10 +88,20 @@ impl EndpointCommands {
             });
     }
 
+    #[cfg(test)]
     pub(super) fn send_next(
         &mut self,
         endpoint_id: &ClientEndpointId,
         endpoints: &mut EndpointRegistry,
+    ) -> Vec<String> {
+        self.send_next_with_pane_jump(endpoint_id, endpoints, |_| false)
+    }
+
+    pub(super) fn send_next_with_pane_jump(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        endpoints: &mut EndpointRegistry,
+        accepts_pane_jump: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let lane = self.lanes.entry(endpoint_id.clone()).or_default();
         let mut cancelled = Vec::new();
@@ -99,7 +110,10 @@ impl EndpointCommands {
         }
         while let Some(queued) = lane.queued.pop_front() {
             let request_id = queued.request.id.clone();
-            if !endpoints.accepts(endpoint_id, queued.generation) {
+            if !endpoints.accepts(endpoint_id, queued.generation)
+                || (request_id.starts_with(PANE_JUMP_REQUEST_PREFIX)
+                    && !accepts_pane_jump(&request_id))
+            {
                 cancelled.push(request_id);
                 continue;
             }

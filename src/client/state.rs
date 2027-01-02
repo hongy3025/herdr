@@ -150,8 +150,34 @@ impl ClientState {
         self.repaint_pending = true;
     }
 
+    pub(super) fn update_pane_navigation(
+        &mut self,
+        endpoints: &endpoint::EndpointRegistry,
+        activation_pending: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(shell) = self.shell.as_mut() else {
+            return false;
+        };
+        let generation = if activation_pending
+            || self.presentation_frozen
+            || !endpoints.active_surface_available()
+            || !shell.endpoint_is_active(endpoints.active_id())
+        {
+            None
+        } else {
+            endpoints
+                .connection(endpoints.active_id())
+                .map(|connection| connection.generation)
+        };
+        shell.update_presented_pane(generation, now)
+    }
+
     pub(super) fn freeze_presentation(&mut self) {
         self.presentation_frozen = true;
+        if let Some(shell) = self.shell.as_mut() {
+            shell.invalidate_pane_acceptance_offer();
+        }
     }
 
     pub(super) fn record_host_theme_update(
@@ -212,11 +238,19 @@ impl ClientState {
         &mut self,
         frame_data: impl Into<frame_output::ComposedFrame>,
     ) {
+        self.present_frozen_chrome_to(&mut io::stdout(), frame_data);
+    }
+
+    pub(super) fn present_frozen_chrome_to(
+        &mut self,
+        writer: &mut impl io::Write,
+        frame_data: impl Into<frame_output::ComposedFrame>,
+    ) {
         let frozen = self.presentation_frozen;
         // Chrome can repaint the frozen source, but cannot retire its staged images.
         let deferred_cleanup = frozen.then(|| std::mem::take(&mut self.pending_native_cleanup));
         self.presentation_frozen = false;
-        self.present_frame(frame_data);
+        self.write_frame_to(writer, frame_data, !frozen);
         self.presentation_frozen = frozen;
         if let Some(cleanup) = deferred_cleanup {
             self.pending_native_cleanup = cleanup;
@@ -558,7 +592,19 @@ impl ClientState {
         writer: &mut impl io::Write,
         frame_data: impl Into<frame_output::ComposedFrame>,
     ) -> bool {
+        self.write_frame_to(writer, frame_data, true)
+    }
+
+    fn write_frame_to(
+        &mut self,
+        writer: &mut impl io::Write,
+        frame_data: impl Into<frame_output::ComposedFrame>,
+        record_shell: bool,
+    ) -> bool {
         if self.presentation_frozen {
+            if let Some(shell) = self.shell.as_mut() {
+                shell.invalidate_unpresented_navigation_hits();
+            }
             return false;
         }
         let frame_output::ComposedFrame {
@@ -584,10 +630,18 @@ impl ClientState {
         if let Err(error) = self.write_composed_output(writer, &encoded.bytes, graphics) {
             tracing::warn!(%error, "failed to present client frame");
             self.repaint_pending = true;
+            if let Some(shell) = self.shell.as_mut() {
+                shell.invalidate_unpresented_navigation_hits();
+            }
             return false;
         }
         self.blit_encoder.commit(frame_data, encoded);
         self.repaint_pending = false;
+        if record_shell {
+            if let Some(shell) = self.shell.as_mut() {
+                shell.record_pane_presentation();
+            }
+        }
         true
     }
 }

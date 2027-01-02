@@ -8,6 +8,7 @@ use ratatui::{
 #[derive(Default)]
 pub(in crate::client::shell) struct SpaceRowWidgets {
     pub pane_dots: Vec<(Rect, String)>,
+    pub pane_overflow: Option<Rect>,
     pub tab_badge: Option<(Rect, String)>,
     pub status_recap: Option<(Rect, String)>,
 }
@@ -46,7 +47,8 @@ pub(in crate::client::shell) fn space_row_height(
     summary: Option<&super::workspace_summary::WorkspaceAgentSummary>,
     config: &crate::config::SpacesSidebarConfig,
 ) -> u16 {
-    let lines = rows.len() + usize::from(space_status_line(summary, config).is_some());
+    let has_status = config.status_text && summary.is_some_and(|summary| summary.winner.is_some());
+    let lines = rows.len() + usize::from(has_status);
     lines.max(1).min(u16::MAX as usize) as u16
 }
 
@@ -424,6 +426,20 @@ pub(crate) fn render_sidebar(
                 hits.workspace_pane_dots
                     .push((rect, ClientEndpointId::Local, pane_id));
             }
+            if let Some(overflow) = widgets.pane_overflow {
+                hits.workspace_pane_overflow.push((
+                    overflow,
+                    WorkspaceNavigationTarget::for_snapshot(
+                        &ClientEndpointId::Local,
+                        snapshot,
+                        state
+                            .endpoints
+                            .first()
+                            .and_then(|endpoint| endpoint.snapshot_generation),
+                        &workspace.workspace_id,
+                    ),
+                ));
+            }
             if let Some((rect, pane_id)) = widgets.status_recap {
                 hits.agent_recap_previews
                     .push((rect, ClientEndpointId::Local, pane_id));
@@ -536,6 +552,7 @@ pub(crate) fn render_sidebar(
         config,
         state.selected_workspace_id.or(state.linked_workspace_id),
         state.agent_scroll,
+        super::attention::attention_total(state.endpoints),
         hits,
     );
 
@@ -708,6 +725,9 @@ pub(in crate::client::shell) fn render_parent_group_toggle(
     collapsed_groups: &HashSet<String>,
     palette: &Palette,
 ) -> Option<(Rect, String)> {
+    if workspace_rect.is_empty() {
+        return None;
+    }
     let key = parent_group_key(snapshot, workspace_index)?;
     let toggle = Rect::new(
         workspace_rect.right().saturating_sub(1),
@@ -766,25 +786,30 @@ pub(in crate::client::shell) fn workspace_rows(
     indented: bool,
     config: &SpacesSidebarConfig,
 ) -> Vec<Vec<crate::ui::ResolvedToken>> {
-    let label = if indented && !workspace.custom_label {
-        workspace
-            .branch
-            .as_deref()
-            .and_then(|branch| branch.strip_prefix("worktree/").or(Some(branch)))
-            .unwrap_or(&workspace.label)
-    } else {
-        &workspace.label
-    };
+    let label = &workspace.label;
+    let branch = workspace
+        .branch
+        .as_deref()
+        .filter(|branch| !branch.trim().is_empty());
+    // A branch-only template still needs the branch, even when it equals the
+    // unrendered workspace name.
+    let duplicates_name = indented
+        && branch == Some(label.as_str())
+        && config.rows.iter().flatten().any(|token| {
+            matches!(token.parts().0, crate::config::SpaceSidebarToken::Workspace)
+                && token.style_for_value(label).is_some()
+        });
     let token_values = workspace.tokens.iter().cloned().collect::<HashMap<_, _>>();
     crate::ui::sidebar_space_rows(
         config,
         crate::ui::SpaceTokenContext {
             workspace: label,
-            branch: workspace.branch.as_deref(),
+            branch,
             state_text: status_text(status),
             ahead_behind: workspace.git_ahead_behind,
             tokens: &token_values,
-            suppress_git_details: indented,
+            show_branch: !duplicates_name,
+            show_git_status: !indented,
         },
     )
 }
@@ -806,17 +831,99 @@ pub(in crate::client::shell) struct SpaceRowRender<'a> {
     pub summary: Option<&'a super::workspace_summary::WorkspaceAgentSummary>,
 }
 
+#[derive(Default)]
+struct StripBudget {
+    visible: usize,
+    last_dot_replacement: Option<usize>,
+    hidden: usize,
+    show_tabs: bool,
+}
+
+impl StripBudget {
+    fn width(&self, tabs: usize) -> u16 {
+        let more = if self.hidden == 0 {
+            0
+        } else {
+            1 + digits(self.hidden)
+        };
+        let badge = if self.show_tabs { digits(tabs) } else { 0 };
+        let items = u16::from(badge > 0) + u16::from(more > 0) + u16::from(self.visible > 0);
+        // A gap before each widget, but none between the dots themselves.
+        badge + self.visible as u16 + more + items
+    }
+}
+
+fn digits(value: usize) -> u16 {
+    value.checked_ilog10().unwrap_or(0) as u16 + 1
+}
+
+fn strip_budget(cells: u16, tabs: usize, panes: usize, winner: Option<usize>) -> StripBudget {
+    let panes = if panes >= 2 { panes } else { 0 };
+    for show_tabs in [true, false].into_iter().filter(|&show| !show || tabs >= 2) {
+        for visible in (0..=panes.min(6)).rev() {
+            let budget = StripBudget {
+                visible,
+                last_dot_replacement: winner.filter(|&index| visible > 0 && index >= visible),
+                hidden: panes - visible,
+                show_tabs,
+            };
+            if budget.width(tabs) <= cells {
+                return budget;
+            }
+        }
+    }
+    StripBudget::default()
+}
+
+/// Protect the first six cells of a name and configured text/status before
+/// placing optional widgets. Git counts may spend only what's left.
+fn space_text_budget(row: &[crate::ui::ResolvedToken], icon_width: u16) -> (u16, u16) {
+    use crate::ui::ResolvedTokenKind::*;
+    let mut protected = 0u16;
+    let mut git = 0u16;
+    let mut previous_is_icon = None;
+    for token in row {
+        let (width, is_icon) = match &token.kind {
+            GitStatus { ahead, behind } => {
+                git = git.saturating_add(
+                    u16::from(*ahead > 0) * (1 + digits(*ahead))
+                        + u16::from(*behind > 0) * (1 + digits(*behind))
+                        + u16::from(*ahead > 0 && *behind > 0)
+                        + u16::from(row.len() > 1),
+                );
+                continue;
+            }
+            StateIcon => (icon_width, true),
+            SpaceWorkspace(text) | Branch(text) | StateText(text) | Custom(text) => {
+                (display_width(text).min(6), false)
+            }
+            _ => continue,
+        };
+        let separator = previous_is_icon.map_or(0, |icon| if icon { 1 } else { 3 });
+        protected = protected.saturating_add(width + separator);
+        previous_is_icon = Some(is_icon);
+    }
+    if previous_is_icon.is_some() {
+        (protected, git)
+    } else {
+        (git, 0)
+    }
+}
+
 pub(in crate::client::shell) fn render_workspace_rows(
     buffer: &mut Buffer,
     area: Rect,
     row: SpaceRowRender<'_>,
     widgets: &mut SpaceRowWidgets,
 ) {
+    if area.is_empty() {
+        return;
+    }
     let SpaceRowRender {
         status,
         indicators,
         entry,
-        rows,
+        mut rows,
         focused,
         selected,
         linked,
@@ -828,18 +935,69 @@ pub(in crate::client::shell) fn render_workspace_rows(
         tab_count,
         summary,
     } = row;
-    let dots = summary
-        .filter(|_| spaces.pane_strip)
-        .map(|summary| summary.pane_dots.as_slice())
-        .filter(|dots| dots.len() >= 2);
-    let badge = (tab_count >= 2).then(|| tab_count.to_string());
-    let widget_content_width = badge.as_ref().map_or(0, |badge| {
-        display_width(badge) as usize + usize::from(dots.is_some())
-    }) + dots.map_or(0, |dots| dots.len());
-    let widget_gap = usize::from(widget_content_width > 0);
-    let widget_width = widget_content_width + widget_gap;
-    let text_right = area.right().saturating_sub(2);
-    let first_row_text_right = text_right.saturating_sub(widget_width as u16);
+    let pane_summary = summary.filter(|_| spaces.pane_strip);
+    let pane_count = pane_summary.map_or(0, |summary| summary.pane_dots.len());
+    let winner = pane_summary.and_then(|summary| summary.winner_dot_index);
+    let icon = status_icon(status, indicators);
+    let icon_width = display_width(icon);
+    let (protected, git) = rows
+        .first()
+        .map_or((0, 0), |row| space_text_budget(row, icon_width));
+    let text_right = area
+        .right()
+        .saturating_sub(if area.width >= 24 { 2 } else { 1 });
+    let usable = text_right.saturating_sub(area.x);
+    let strip_minimum = match pane_count {
+        0 | 1 => 0,
+        2..=4 => pane_count as u16 + 1,
+        _ => 4 + digits(pane_count - 1), // One dot and +N, with their gaps.
+    };
+    let indent_budget = usable
+        .saturating_sub(protected)
+        .saturating_sub(strip_minimum);
+    let first_indent = if entry.indented {
+        match (indent_budget, entry.last_child) {
+            (6.., true) => "   └─ ",
+            (6.., false) => "   ├─ ",
+            (3..=5, true) => " └ ",
+            (3..=5, false) => " ├ ",
+            (1..=2, true) => "└",
+            (1..=2, false) => "├",
+            _ => "",
+        }
+    } else if usable > protected {
+        " "
+    } else {
+        ""
+    };
+    let indent = display_width(first_indent);
+    let text_cells = usable.saturating_sub(indent);
+    let status_is_first = rows.is_empty()
+        && spaces.status_text
+        && summary.is_some_and(|summary| summary.winner.is_some());
+    let strip = if status_is_first {
+        // The status line is the first visible row when all configured tokens
+        // are absent; don't put widget hits beneath it.
+        StripBudget::default()
+    } else {
+        strip_budget(
+            text_cells.saturating_sub(protected),
+            tab_count,
+            pane_count,
+            winner,
+        )
+    };
+    let widget_width = strip.width(tab_count);
+    let first_row_text_right = text_right.saturating_sub(widget_width);
+    if git > 0
+        && protected > 0
+        && text_cells.saturating_sub(widget_width) < protected.saturating_add(git)
+    {
+        rows[0]
+            .retain(|token| !matches!(token.kind, crate::ui::ResolvedTokenKind::GitStatus { .. }));
+    }
+
+    let details_indent = if entry.indented { indent + 2 } else { 3 };
     for (row_index, row) in rows.iter().enumerate() {
         let y = area.y + row_index as u16;
         if y >= area.bottom() {
@@ -850,32 +1008,34 @@ pub(in crate::client::shell) fn render_workspace_rows(
         } else {
             text_right
         };
-        let mut x = area.x;
-        if entry.indented {
-            let prefix = if row_index == 0 {
-                if entry.last_child {
-                    "   └─ "
-                } else {
-                    "   ├─ "
-                }
-            } else if entry.last_child {
-                "        "
-            } else {
-                "   │    "
-            };
-            x = put_segment(
+        let x = if row_index == 0 {
+            put_segment(
                 buffer,
-                x,
+                area.x,
                 y,
-                area.right(),
-                prefix,
+                row_text_right,
+                first_indent,
                 Style::default().fg(palette.overlay0),
-            );
-        } else if row_index == 0 {
-            x = x.saturating_add(1);
+            )
         } else {
-            x = x.saturating_add(3);
-        }
+            if entry.indented && !entry.last_child && indent > 0 {
+                let rail = match indent {
+                    6 => 3,
+                    3 => 1,
+                    _ => 0,
+                };
+                let x = area.x.saturating_add(rail);
+                put_text(
+                    buffer,
+                    x,
+                    y,
+                    u16::from(x < text_right),
+                    "│",
+                    Style::default().fg(palette.overlay0),
+                );
+            }
+            area.x.saturating_add(details_indent).min(row_text_right)
+        };
         let highlighted = focused || dragged;
         let workspace_style = Style::default()
             .fg(if highlighted {
@@ -895,10 +1055,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
         });
         let spans = crate::ui::resolved_token_spans(
             row,
-            (
-                status_icon(status, indicators),
-                Style::default().fg(status_color(status, palette)),
-            ),
+            (icon, Style::default().fg(status_color(status, palette))),
             Style::default().fg(status_color(status, palette)),
             workspace_style,
             Style::default().fg(palette.mauve),
@@ -913,10 +1070,11 @@ pub(in crate::client::shell) fn render_workspace_rows(
 
     if widget_width > 0 {
         let y = area.y;
-        let mut x = area.right().saturating_sub(2 + widget_width as u16);
-        x = x.saturating_add(widget_gap as u16);
-        if let Some(badge) = badge {
-            let width = display_width(&badge);
+        let mut x = first_row_text_right;
+        if strip.show_tabs {
+            let badge = tab_count.to_string();
+            let width = digits(tab_count);
+            x += 1;
             let color = match summary.and_then(|summary| summary.other_tabs_attention) {
                 Some(crate::api::schema::AgentStatus::Blocked) => palette.red,
                 Some(crate::api::schema::AgentStatus::Done) => palette.teal,
@@ -931,13 +1089,17 @@ pub(in crate::client::shell) fn render_workspace_rows(
                 Style::default().fg(color).add_modifier(Modifier::DIM),
             );
             widgets.tab_badge = Some((Rect::new(x, y, width, 1), workspace_id.to_string()));
-            x = x.saturating_add(width);
-            if dots.is_some() {
-                x = x.saturating_add(1);
-            }
+            x += width;
         }
-        if let Some(dots) = dots {
-            for dot in dots {
+        if let Some(summary) = pane_summary.filter(|_| strip.visible > 0) {
+            x += 1;
+            for index in 0..strip.visible {
+                let dot_index = if index + 1 == strip.visible {
+                    strip.last_dot_replacement.unwrap_or(index)
+                } else {
+                    index
+                };
+                let dot = &summary.pane_dots[dot_index];
                 let dot_status = dot
                     .status
                     .unwrap_or(crate::api::schema::AgentStatus::Unknown);
@@ -959,17 +1121,28 @@ pub(in crate::client::shell) fn render_workspace_rows(
                 x = x.saturating_add(1);
             }
         }
+        if strip.hidden > 0 {
+            x += 1;
+            let more = format!("+{}", strip.hidden);
+            let width = 1 + digits(strip.hidden);
+            let rect = Rect::new(x, y, width, 1);
+            put_text(
+                buffer,
+                x,
+                y,
+                width,
+                &more,
+                Style::default().fg(palette.overlay1),
+            );
+            widgets.pane_overflow = Some(rect);
+        }
     }
 
     if let Some((label, text, _)) = space_status_line(summary, spaces) {
         let y = area.y + rows.len() as u16;
         if y < area.bottom() {
-            let x = if entry.indented {
-                area.x.saturating_add(8)
-            } else {
-                area.x.saturating_add(3)
-            };
-            let text_area = Rect::new(x, y, area.right().saturating_sub(2).saturating_sub(x), 1);
+            let x = area.x.saturating_add(details_indent).min(text_right);
+            let text_area = Rect::new(x, y, text_right.saturating_sub(x), 1);
             let line = Line::from(vec![
                 ratatui::text::Span::styled(
                     label.as_str(),

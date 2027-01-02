@@ -36,11 +36,25 @@ pub(crate) enum ClientEndpointFocusTarget {
     Workspace(String),
     Tab(String),
     Pane(String),
-    #[cfg(windows)]
-    Notification {
+    PaneAtBoot {
         pane_id: String,
         boot_id: String,
+        /// None is the existing Windows notification path, not a scoped input handoff.
+        jump_id: Option<u64>,
     },
+}
+
+impl ClientEndpointFocusTarget {
+    pub(crate) fn pane_jump_id(&self) -> Option<u64> {
+        match self {
+            Self::PaneAtBoot { jump_id, .. } => *jump_id,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches_boot(&self, boot: &str) -> bool {
+        !matches!(self, Self::PaneAtBoot { boot_id, .. } if boot_id != boot)
+    }
 }
 
 impl ClientShellState {
@@ -102,6 +116,7 @@ impl ClientShellState {
                 .any(|endpoint| &endpoint.endpoint_id == endpoint_id)
         });
         self.endpoints = next;
+        self.reconcile_pane_trail(None);
     }
 
     pub(crate) fn select_unavailable_local(&mut self) {
@@ -134,6 +149,7 @@ impl ClientShellState {
             endpoint.pending_agent_view_projection = None;
             endpoint.agent_view_projection_supported = false;
         }
+        self.reconcile_pane_trail(None);
     }
 
     pub(crate) fn set_endpoint_status(
@@ -156,6 +172,9 @@ impl ClientShellState {
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
         {
             endpoint.status = status;
+        }
+        if status == ClientEndpointStatus::Disabled {
+            self.reconcile_pane_trail(None);
         }
     }
 
@@ -590,6 +609,7 @@ impl ClientShellState {
             .is_some_and(|previous| previous.boot_id != snapshot.boot_id);
         if boot_changed {
             self.retire_endpoint_notifications(endpoint_id);
+            self.pane_jump_target_unavailable(endpoint_id);
         }
         self.endpoints[index]
             .agent_presentation
@@ -668,6 +688,7 @@ impl ClientShellState {
                 endpoint.agent_view_projection = None;
             }
         }
+        self.reconcile_pane_trail(Some(endpoint_id));
     }
 
     pub(crate) fn acknowledge_active_surface_agents(&mut self, surface: &PaneSurfaceFrame) -> bool {

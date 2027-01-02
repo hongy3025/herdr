@@ -712,7 +712,10 @@ impl ClientShellState {
     /// Hit-test order determines which overlapping control receives the event;
     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
-        self.update_link_hover(mouse, outcome);
+        let waiting_for_pane = self.pane_jump_blocks_input();
+        if !waiting_for_pane {
+            self.update_link_hover(mouse, outcome);
+        }
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate
             && self.workspace_preview_action_blocked()
@@ -928,6 +931,9 @@ impl ClientShellState {
                     if button == gesture.button
             );
             if gesture_event {
+                if waiting_for_pane && matches!(mouse.kind, MouseEventKind::Drag(_)) {
+                    return;
+                }
                 let button = gesture.button;
                 let modifiers = mouse.modifiers.difference(gesture.stripped_modifiers);
                 let hit = if gesture.hit.popup {
@@ -962,10 +968,16 @@ impl ClientShellState {
                 return;
             }
         }
-        if self.popup_pending {
+        if self.popup_pending && !waiting_for_pane {
             return;
         }
-        if let Some(hit) = self.hits.popup.clone() {
+        if let Some(hit) = self
+            .hits
+            .popup
+            .as_ref()
+            .filter(|_| !waiting_for_pane)
+            .cloned()
+        {
             if super::contains(hit.inner_rect, point) {
                 match mouse.kind {
                     MouseEventKind::Down(button) => {
@@ -994,10 +1006,11 @@ impl ClientShellState {
             }
             return;
         }
-        if self.popup_terminal_id.is_some() {
+        if self.popup_terminal_id.is_some() && !waiting_for_pane {
             return;
         }
         if self.config.mouse_capture
+            && !waiting_for_pane
             && !self.replaying_url_click
             && self.overlay.is_none()
             && self.mode == ClientShellMode::Terminal
@@ -1071,6 +1084,35 @@ impl ClientShellState {
         }
         if self.handle_mobile_mouse(mouse, outcome) {
             return;
+        }
+        if waiting_for_pane && self.overlay.is_none() {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && super::contains(self.hits.pane_jump_accept, point)
+            {
+                self.accept_current_pane(outcome);
+                return;
+            }
+            if matches!(
+                self.chrome_drag,
+                Some(ClientChromeDrag::PaneSplit { .. } | ClientChromeDrag::PaneScrollbar { .. })
+            ) {
+                self.chrome_drag = None;
+            }
+            if self.last_composed_size.is_some_and(|(cols, rows)| {
+                super::contains(self.layout(cols, rows).pane_surface, point)
+            }) {
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) {
+                    self.pane_jump_input_dropped(outcome);
+                }
+                return;
+            }
         }
         if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
             match self.chrome_drag.as_ref() {
@@ -1712,7 +1754,15 @@ impl ClientShellState {
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if super::contains(self.hits.navigator_scrollbar, point) {
+                    if let Some((_, control)) = self
+                        .hits
+                        .navigator_controls
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                        .cloned()
+                    {
+                        self.activate_navigator_control(control, outcome);
+                    } else if super::contains(self.hits.navigator_scrollbar, point) {
                         if let Some(metrics) = self.hits.navigator_scroll_metrics {
                             if let Some(grab_row_offset) = crate::ui::scrollbar_thumb_grab_offset(
                                 metrics,
@@ -1735,31 +1785,23 @@ impl ClientShellState {
                             }
                         }
                     } else if super::contains(self.hits.navigator_search, point) {
-                        if let Some(ClientShellOverlay::Navigator(navigator)) =
-                            self.overlay.as_mut()
-                        {
-                            navigator.search_focused = true;
-                            navigator.filter = None;
-                        }
+                        self.focus_navigator_search();
                         outcome.repaint = true;
                     } else if let Some((_, target)) = row_hit {
-                        if let Some(ClientShellOverlay::Navigator(navigator)) =
-                            self.overlay.as_mut()
-                        {
-                            navigator.selected = Some(target);
-                        }
-                        self.accept_navigator_selection(outcome);
+                        self.click_navigator_row(target, outcome);
+                    } else if self.hits.navigator_popup.is_empty() {
+                        self.reject_unmapped_navigator_click(outcome);
                     } else if !super::contains(self.hits.navigator_popup, point) {
-                        self.overlay = None;
+                        self.dismiss_navigator();
                         outcome.repaint = true;
                     }
                 }
                 MouseEventKind::ScrollUp => {
-                    self.move_navigator_selection(-3);
+                    self.scroll_navigator_overlay(-3);
                     outcome.repaint = true;
                 }
                 MouseEventKind::ScrollDown => {
-                    self.move_navigator_selection(3);
+                    self.scroll_navigator_overlay(3);
                     outcome.repaint = true;
                 }
                 _ => {}
@@ -2090,6 +2132,11 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if super::contains(self.hits.attention_button, point) {
+                    self.open_attention();
+                    outcome.repaint = true;
+                    return;
+                }
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }
@@ -2166,6 +2213,23 @@ impl ClientShellState {
                     }
                 }
                 if self.config.mouse_capture {
+                    if let Some((_, target)) = self
+                        .hits
+                        .workspace_pane_overflow
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                    {
+                        let target = target.clone();
+                        if self.navigation_target_valid(&target) {
+                            self.open_workspace_panes(&target.endpoint_id, &target.workspace_id);
+                        } else {
+                            self.receive_endpoint_unavailable(
+                                "Workspace changed; select it again".into(),
+                            );
+                        }
+                        outcome.repaint = true;
+                        return;
+                    }
                     let dot = self
                         .hits
                         .workspace_pane_dots

@@ -20,6 +20,38 @@ fn restore_mode_bar(
 }
 
 impl ClientShellState {
+    /// Full composition writes hits eagerly. If its frame cannot reach the terminal,
+    /// do not let pane navigation act on identities the user could not have seen.
+    pub(crate) fn invalidate_unpresented_navigation_hits(&mut self) {
+        use super::aggregate_navigation::NavigatorScope;
+        use super::navigation_details::NavigatorControl;
+
+        if matches!(&self.overlay, Some(ClientShellOverlay::Navigator(navigator))
+            if navigator.details.is_some() || !matches!(navigator.scope, NavigatorScope::Directory))
+        {
+            self.clear_navigator_hits();
+        } else {
+            self.hits.navigator_controls.retain(|(_, control)| {
+                matches!(
+                    control,
+                    NavigatorControl::Directory | NavigatorControl::Exit
+                )
+            });
+        }
+        self.hits.mobile_targets.retain(|(_, target)| {
+            !matches!(
+                target,
+                ClientMobileTarget::Scope(_)
+                    | ClientMobileTarget::WorkspaceInfo(_)
+                    | ClientMobileTarget::ScopedPane { .. }
+            )
+        });
+        self.hits.workspace_pane_overflow.clear();
+        self.hits.attention_button = Rect::default();
+        self.hits.pane_jump_accept = Rect::default();
+        self.invalidate_pane_acceptance_offer();
+    }
+
     fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
         let layout = self.layout(cols, rows);
         let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
@@ -29,7 +61,7 @@ impl ClientShellState {
                 .fg(self.config.palette.text)
                 .bg(self.config.palette.panel_bg),
         );
-        self.hits = ShellHitMap::default();
+        self.invalidate_hits();
         let sidebar = if layout.sidebar.width > 0 {
             layout.sidebar
         } else {
@@ -109,8 +141,9 @@ impl ClientShellState {
                 &mut self.hits,
             );
         }
+        let show_message = local_snapshot.is_none() || self.endpoint_error.is_some();
         if !self.config.mouse_capture {
-            self.hits = ShellHitMap::default();
+            self.invalidate_hits();
         }
         let message = self.endpoint_error.clone().unwrap_or_else(|| {
             let status = self
@@ -127,7 +160,7 @@ impl ClientShellState {
         } else {
             Rect::new(0, 0, cols, 1)
         };
-        if local_snapshot.is_none() || self.endpoint_error.is_some() {
+        if show_message {
             render::put_text(
                 &mut buffer,
                 message_area.x,
@@ -156,6 +189,25 @@ impl ClientShellState {
                 &self.config.palette,
             );
         }
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_ref() {
+            let area = if layout.mobile_header.is_empty() {
+                buffer.area
+            } else {
+                layout.pane_surface
+            };
+            let area = unobscured_rows(area, [self.hits.notification_toast]);
+            self.hits.navigator_constrained = area.height < 6;
+            if let Some(mut rendered) = render::render_navigator_overlay(
+                &mut buffer,
+                navigator,
+                &self.endpoints,
+                &self.active_endpoint_id,
+                area,
+                &self.config.palette,
+            ) {
+                install_navigator_hits(&mut self.hits, &mut rendered);
+            }
+        }
         FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
     }
 
@@ -164,11 +216,26 @@ impl ClientShellState {
         cols: u16,
         rows: u16,
     ) -> Option<crate::client::frame_output::ComposedFrame> {
+        let frame = self.compose_frame(cols, rows);
+        if frame.is_none() {
+            self.invalidate_unpresented_navigation_hits();
+        }
+        frame
+    }
+
+    fn compose_frame(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Option<crate::client::frame_output::ComposedFrame> {
         self.last_composed_at = Some(std::time::Instant::now());
         self.selection_repaint_deadline = None;
-        if cols > self.config.mobile_width_threshold && self.mobile_menu != ClientMobileMenu::Spaces
+        if cols > self.config.mobile_width_threshold
+            && (self.mobile_menu != ClientMobileMenu::Spaces
+                || !self.mobile_navigation.in_directory())
         {
             self.mobile_menu = ClientMobileMenu::Spaces;
+            self.mobile_navigation = Default::default();
             if self.mode == ClientShellMode::Navigate {
                 self.mode = self.copy_or_terminal_mode();
                 self.navigate_workspace_id = None;
@@ -381,6 +448,13 @@ impl ClientShellState {
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
+        let overlay_bounds = if layout.mobile_header.is_empty() {
+            buffer.area
+        } else {
+            layout.pane_surface
+        };
+        let mut diagnostic_bounds = Rect::default();
+        let mut lifecycle_bounds = Rect::default();
         let has_selection = self
             .selection
             .as_ref()
@@ -512,18 +586,23 @@ impl ClientShellState {
                     notice_area,
                     diagnostic,
                     &self.config.palette,
-                    |rect| occlusion.cover(rect),
+                    |rect| {
+                        occlusion.cover(rect);
+                        diagnostic_bounds = rect;
+                    },
                 );
             }
             let lifecycle_offset = active_lifecycle.as_ref().map_or(0, |(label, status)| {
-                occlusion.cover(endpoint_notices::render_lifecycle_banner(
+                let banner = endpoint_notices::render_lifecycle_banner(
                     &mut composed,
                     notice_area,
                     label,
                     *status,
                     u16::from(has_config_diagnostic),
                     &self.config.palette,
-                ));
+                );
+                occlusion.cover(banner);
+                lifecycle_bounds = banner;
                 1
             });
             if let Some(notice) = self.visible_endpoint_notice.as_ref() {
@@ -667,6 +746,14 @@ impl ClientShellState {
                     viewport_bottom = self.hits.notification_toast.y;
                 }
             }
+            let (previous_pane, previous_choice) = if menu == ClientMobileMenu::Menu {
+                (
+                    self.previous_pane_key().cloned(),
+                    self.previous_pane_choice(),
+                )
+            } else {
+                (None, None)
+            };
             super::mobile::render_mobile_switcher(
                 &mut composed,
                 Rect::new(
@@ -685,6 +772,9 @@ impl ClientShellState {
                     .filter(|_| valid_navigation_target),
                 &mut self.mobile_switcher_scroll,
                 &mut self.reveal_mobile_workspace,
+                &mut self.mobile_navigation,
+                previous_pane.as_ref(),
+                previous_choice,
                 &mut self.hits,
             );
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
@@ -696,8 +786,41 @@ impl ClientShellState {
         if let Some(bar) = mode_bar {
             occlusion.cover(bar);
         }
+        if self.overlay.is_none() && mobile_menu.is_none() {
+            if let Some(status) = self.pane_jump_status() {
+                let banner_area = unobscured_rows(
+                    layout.pane_surface,
+                    [
+                        diagnostic_bounds,
+                        lifecycle_bounds,
+                        self.hits.notification_toast,
+                    ],
+                );
+                if !banner_area.is_empty() {
+                    let mut composed = frame.to_ratatui_buffer()?;
+                    let (banner, accept) = render_pane_jump_status(
+                        &mut composed,
+                        banner_area,
+                        status,
+                        &self.config.palette,
+                    );
+                    self.hits.pane_jump_accept = accept;
+                    occlusion.cover(banner);
+                    frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
+                }
+            }
+        }
         if let Some(overlay) = self.overlay.as_ref() {
             let mut composed = frame.to_ratatui_buffer()?;
+            let navigator_area = unobscured_rows(
+                overlay_bounds,
+                [
+                    diagnostic_bounds,
+                    lifecycle_bounds,
+                    self.hits.notification_toast,
+                    mode_bar.unwrap_or_default(),
+                ],
+            );
             let cursor = if let ClientShellOverlay::ContextMenu(menu) = overlay {
                 let rendered =
                     render::render_context_menu(&mut composed, menu, &self.config.palette)?;
@@ -716,12 +839,13 @@ impl ClientShellState {
                 self.hits.global_menu_rows = rendered.menu_rows;
                 None
             } else {
-                let rendered = render::render_client_overlay(
+                let mut rendered = render::render_client_overlay(
                     &mut composed,
                     overlay,
                     snapshot,
                     &self.endpoints,
                     &self.active_endpoint_id,
+                    navigator_area,
                     &self.config.keybinds,
                     &self.config.palette,
                 )?;
@@ -729,11 +853,7 @@ impl ClientShellState {
                 self.hits.overlay_primary = rendered.primary;
                 self.hits.overlay_clear = rendered.clear;
                 self.hits.overlay_cancel = rendered.cancel;
-                self.hits.navigator_popup = rendered.navigator_popup;
-                self.hits.navigator_search = rendered.navigator_search;
-                self.hits.navigator_rows = rendered.navigator_rows;
-                self.hits.navigator_scrollbar = rendered.navigator_scrollbar;
-                self.hits.navigator_scroll_metrics = rendered.navigator_scroll_metrics;
+                install_navigator_hits(&mut self.hits, &mut rendered);
                 self.hits.worktree_search = rendered.worktree_search;
                 self.hits.worktree_rows = rendered.worktree_rows;
                 self.hits.help_popup = rendered.help_popup;
@@ -781,6 +901,126 @@ impl ClientShellState {
         let graphics = self.compose_graphics(layout, &occlusion);
         Some(crate::client::frame_output::ComposedFrame { frame, graphics })
     }
+}
+
+fn install_navigator_hits(hits: &mut ShellHitMap, rendered: &mut render::OverlayRender) {
+    hits.navigator_popup = rendered.navigator_popup;
+    hits.navigator_search = rendered.navigator_search;
+    hits.navigator_rows = std::mem::take(&mut rendered.navigator_rows);
+    hits.navigator_controls = std::mem::take(&mut rendered.navigator_controls);
+    hits.navigator_confirm_rows = std::mem::take(&mut rendered.navigator_confirm_rows);
+    hits.navigator_constrained = rendered.navigator_constrained;
+    hits.navigator_scrollbar = rendered.navigator_scrollbar;
+    hits.navigator_scroll_metrics = rendered.navigator_scroll_metrics;
+}
+
+fn unobscured_rows<const N: usize>(area: Rect, mut obstructions: [Rect; N]) -> Rect {
+    obstructions.sort_unstable_by_key(|obstruction| obstruction.y);
+    let mut best = Rect { height: 0, ..area };
+    let mut start = area.y;
+    for obstruction in obstructions
+        .into_iter()
+        .map(|obstruction| area.intersection(obstruction))
+        .filter(|obstruction| !obstruction.is_empty())
+        .chain([Rect {
+            y: area.bottom(),
+            height: 0,
+            ..area
+        }])
+    {
+        let height = obstruction.y.saturating_sub(start);
+        if height > best.height {
+            best = Rect {
+                y: start,
+                height,
+                ..area
+            };
+        }
+        start = start.max(obstruction.bottom());
+    }
+    best
+}
+
+fn render_pane_jump_status(
+    buffer: &mut Buffer,
+    area: Rect,
+    (title, target, actionable): (&str, String, bool),
+    palette: &Palette,
+) -> (Rect, Rect) {
+    let label = "Use current";
+    let width = render::display_width(label);
+    let columns = area.width;
+    let single_row = usize::from(columns)
+        >= [
+            render::display_width(title),
+            3,
+            render::display_width(&target),
+            width,
+            1,
+        ]
+        .into_iter()
+        .map(usize::from)
+        .sum::<usize>();
+    let actionable = actionable && columns >= width && (single_row || area.height >= 3);
+    let stacked = actionable && !single_row;
+    let banner = Rect::new(area.x, area.y, columns, if stacked { 3 } else { 1 });
+    let accept = if actionable {
+        Rect::new(area.right() - width, banner.bottom() - 1, width, 1)
+    } else {
+        Rect::default()
+    };
+    let style = Style::default().fg(palette.text).bg(palette.panel_bg);
+    ratatui::widgets::Widget::render(ratatui::widgets::Clear, banner, buffer);
+    buffer.set_style(banner, style);
+    let max = if accept.y == banner.y && !accept.is_empty() {
+        accept.x - area.x - 1
+    } else {
+        area.width
+    };
+    if stacked {
+        render::put_text(buffer, area.x, area.y, columns, title, style);
+        let context = target.rsplit_once(" · ").map(|(context, pane)| {
+            let machine = context
+                .split_once(" · ")
+                .map_or(context, |(machine, _)| machine);
+            let suffix = crate::ui::clipped_context(pane, usize::from(columns.saturating_sub(5)));
+            let machine = crate::ui::clipped_context(
+                machine,
+                usize::from(columns.saturating_sub(render::display_width(&suffix) + 1)),
+            );
+            format!("{machine} {suffix}")
+        });
+        render::put_text(
+            buffer,
+            area.x,
+            area.y + 1,
+            columns,
+            context.as_deref().unwrap_or(&target),
+            style,
+        );
+    } else {
+        render::put_text(
+            buffer,
+            area.x,
+            area.y,
+            max,
+            &format!("{title} → {target}"),
+            style,
+        );
+    }
+    if !accept.is_empty() {
+        render::put_text(
+            buffer,
+            accept.x,
+            accept.y,
+            accept.width,
+            label,
+            style
+                .fg(palette.accent)
+                .add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+        );
+    }
+    (banner, accept)
 }
 
 fn client_copy_surface_coherent(copy_mode: Option<&ClientCopyModeState>, hit: &PaneHit) -> bool {

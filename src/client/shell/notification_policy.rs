@@ -252,15 +252,22 @@ impl ClientShellState {
         (effects, repaint)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn notification_target_is_current(
+    pub(crate) fn pane_focus_target_is_current(
         &self,
         endpoint_id: &ClientEndpointId,
         target: &ClientEndpointFocusTarget,
     ) -> bool {
-        let ClientEndpointFocusTarget::Notification { pane_id, boot_id } = target else {
+        let ClientEndpointFocusTarget::PaneAtBoot {
+            pane_id,
+            boot_id,
+            jump_id,
+        } = target
+        else {
             return true;
         };
+        if let Some(id) = jump_id {
+            return self.pane_jump_intent_is_current(endpoint_id, pane_id, boot_id, *id);
+        }
         self.endpoint_is_online(endpoint_id)
             && self
                 .endpoints
@@ -278,12 +285,13 @@ impl ClientShellState {
         &mut self,
         target: ClientSystemNotificationTarget,
     ) -> ClientShellInput {
-        let focus = ClientEndpointFocusTarget::Notification {
+        let focus = ClientEndpointFocusTarget::PaneAtBoot {
             pane_id: target.pane_id,
             boot_id: target.boot_id,
+            jump_id: None,
         };
         let mut outcome = ClientShellInput::default();
-        if self.notification_target_is_current(&target.endpoint_id, &focus) {
+        if self.pane_focus_target_is_current(&target.endpoint_id, &focus) {
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id: target.endpoint_id,
                 target: Some(focus),

@@ -1,3 +1,9 @@
+use super::aggregate_navigation::{
+    navigator_rows, navigator_selected_index, navigator_workspace_target, NavigatorScope,
+};
+use super::navigation_details::{
+    pane_suffix, render_navigation_details, scoped_row_identity, NavigatorControl,
+};
 use super::*;
 
 mod settings_overlay;
@@ -12,7 +18,10 @@ pub(crate) struct OverlayRender {
     pub(crate) cancel: Rect,
     pub(crate) navigator_popup: Rect,
     pub(crate) navigator_search: Rect,
+    pub(in crate::client::shell) navigator_controls: Vec<(Rect, NavigatorControl)>,
     pub(crate) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
+    pub(crate) navigator_confirm_rows: Vec<Rect>,
+    pub(crate) navigator_constrained: bool,
     pub(crate) navigator_scrollbar: Rect,
     pub(crate) navigator_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(crate) worktree_search: Rect,
@@ -40,6 +49,7 @@ pub(crate) fn render_client_overlay(
     s: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    navigator_area: Rect,
     k: &LiveKeybindConfig,
     p: &Palette,
 ) -> Option<OverlayRender> {
@@ -67,7 +77,7 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
         ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
         ClientShellOverlay::Navigator(v) => {
-            render_navigator_overlay(b, v, endpoints, active_endpoint_id, p)
+            render_navigator_overlay(b, v, endpoints, active_endpoint_id, navigator_area, p)
         }
         ClientShellOverlay::Settings(v) => {
             settings_overlay::render_settings_overlay(b, v, s.integration_updates_available, p)
@@ -808,19 +818,19 @@ fn render_rename_overlay(
     })
 }
 
-fn render_navigator_overlay(
+pub(in crate::client::shell) fn render_navigator_overlay(
     b: &mut Buffer,
     n: &ClientNavigatorOverlay,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    a: Rect,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let a = b.area;
     let width = a.width.saturating_sub(4).min(116);
     let height = a.height.saturating_sub(2).min(42);
-    if width < 4 || height < 9 {
-        return None;
-    }
+    let rows = navigator_rows(endpoints, active_endpoint_id, n);
+    let compact = a.width < 36 || height < 9;
+    let interactive = b.area.width >= 16 && b.area.height >= 6;
     let q = Rect::new(
         a.x + (a.width - width) / 2,
         a.y + (a.height - height) / 2,
@@ -828,6 +838,36 @@ fn render_navigator_overlay(
         height,
     )
     .intersection(a);
+    if let Some(details) = &n.details {
+        let mut rendered = render_navigation_details(
+            b,
+            if compact { a } else { q },
+            interactive,
+            details,
+            endpoints,
+            p,
+        );
+        rendered.navigator_constrained = compact;
+        return Some(rendered);
+    }
+    let selected = navigator_selected_index(&rows, n);
+    let workspace =
+        selected.and_then(|index| navigator_workspace_target(endpoints, &rows[index].target));
+    if compact || !matches!(n.scope, NavigatorScope::Directory) {
+        let area = if compact { a } else { q };
+        return Some(render_extended_navigator(
+            b,
+            area,
+            n,
+            &rows,
+            selected,
+            workspace,
+            endpoints,
+            compact,
+            interactive,
+            p,
+        ));
+    }
     let i = panel(b, q, p.accent, p.panel_bg)?;
     put_text(
         b,
@@ -837,19 +877,10 @@ fn render_navigator_overlay(
         " Go to ",
         Style::default().fg(p.accent).bg(p.panel_bg),
     );
-    let rows = super::aggregate_navigation::navigator_rows(endpoints, active_endpoint_id, n);
     let search = if n.search_focused {
         " / ".to_owned()
     } else if let Some(f) = n.filter {
-        format!(
-            " / {}",
-            match f {
-                ClientNavigatorFilter::Blocked => "blocked",
-                ClientNavigatorFilter::Working => "working",
-                ClientNavigatorFilter::Idle => "idle",
-                ClientNavigatorFilter::Done => "done",
-            }
-        )
+        format!(" / {}", navigator_filter_label(f))
     } else if n.query.is_empty() {
         " / search agents and terminals".to_owned()
     } else {
@@ -899,16 +930,18 @@ fn render_navigator_overlay(
         &count,
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );
-    put_text(
+    let navigator_controls = render_navigator_controls(
         b,
-        i.x,
-        i.y + 1,
-        i.width,
-        &"─".repeat(i.width as usize),
-        Style::default().fg(p.surface1).bg(p.panel_bg),
+        Rect::new(i.x, i.y + 1, i.width, 1),
+        n,
+        workspace,
+        endpoints,
+        false,
+        false,
+        p,
     );
     let body = Rect::new(i.x, i.y + 2, i.width, i.height.saturating_sub(5));
-    let selected = super::aggregate_navigation::navigator_selected_index(&rows, n).unwrap_or(0);
+    let selected = selected.unwrap_or(0);
     let max = rows.len().saturating_sub(body.height as usize);
     let scroll = n
         .scroll
@@ -1147,6 +1180,7 @@ fn render_navigator_overlay(
         cancel: Rect::default(),
         navigator_popup: q,
         navigator_search: Rect::new(i.x, i.y, i.width, 1),
+        navigator_controls,
         navigator_rows: row_hits,
         navigator_scrollbar: scrollbar.unwrap_or_default(),
         navigator_scroll_metrics: Some(metrics),
@@ -1155,6 +1189,327 @@ fn render_navigator_overlay(
         cursor,
         ..OverlayRender::default()
     })
+}
+
+fn navigator_filter_label(filter: ClientNavigatorFilter) -> &'static str {
+    match filter {
+        ClientNavigatorFilter::Blocked => "blocked",
+        ClientNavigatorFilter::Working => "working",
+        ClientNavigatorFilter::Idle => "idle",
+        ClientNavigatorFilter::Done => "done",
+    }
+}
+
+fn render_extended_navigator(
+    b: &mut Buffer,
+    area: Rect,
+    n: &ClientNavigatorOverlay,
+    rows: &[ClientNavigatorRow],
+    selected: Option<usize>,
+    workspace: Option<WorkspaceNavigationTarget>,
+    endpoints: &[ClientShellEndpoint],
+    constrained: bool,
+    interactive: bool,
+    p: &Palette,
+) -> OverlayRender {
+    let mut rendered = OverlayRender {
+        area,
+        navigator_popup: area,
+        navigator_constrained: constrained,
+        ..OverlayRender::default()
+    };
+    if area.is_empty() {
+        return rendered;
+    }
+    let style = Style::default().fg(p.text).bg(p.panel_bg);
+    ratatui::widgets::Widget::render(ratatui::widgets::Clear, area, b);
+    b.set_style(area, style);
+    let combined = area.height == 2;
+    let exit_only = area.height < 2 || !interactive;
+    let toolbar_width = if combined && !exit_only {
+        if n.search_focused {
+            area.width.min(2)
+        } else {
+            area.width.saturating_sub(5).min(11)
+        }
+    } else {
+        area.width
+    };
+    let toolbar = Rect::new(area.right() - toolbar_width, area.y, toolbar_width, 1);
+    rendered.navigator_controls =
+        render_navigator_controls(b, toolbar, n, workspace, endpoints, exit_only, combined, p);
+    if exit_only {
+        return rendered;
+    }
+    let title_rect = if combined {
+        Rect::new(area.x, area.y, area.width.saturating_sub(toolbar_width), 1)
+    } else {
+        Rect::new(area.x, area.y + 1, area.width, 1)
+    };
+    let directory = matches!(n.scope, NavigatorScope::Directory);
+    let stale = !directory && selected.is_none() && (n.selected.is_some() || !rows.is_empty());
+    let title = match &n.scope {
+        NavigatorScope::Directory => {
+            if n.search_focused {
+                " / ".into()
+            } else if let Some(filter) = n.filter {
+                format!(" / {}", navigator_filter_label(filter))
+            } else if !n.query.is_empty() {
+                format!(" / {}", n.query)
+            } else {
+                if combined { "Goto" } else { "Go to / search" }.into()
+            }
+        }
+        _ if stale && combined => "Stale".into(),
+        NavigatorScope::Attention if combined => "Attn".into(),
+        NavigatorScope::Panes(_) if combined => "Panes".into(),
+        NavigatorScope::Attention if stale && area.height == 3 => "Attention stale".into(),
+        NavigatorScope::Panes(_) if stale && area.height == 3 => "Panes changed".into(),
+        NavigatorScope::Back(_) if stale && area.height == 3 => "Back unavailable".into(),
+        NavigatorScope::Attention if area.width < 20 => "Attention online".into(),
+        NavigatorScope::Attention => {
+            format!(
+                "Attention · online · {}",
+                super::attention::attention_total(endpoints)
+            )
+        }
+        NavigatorScope::Panes(_) => format!("Panes · {}", rows.len()),
+        NavigatorScope::Back(_) => "Back".into(),
+    };
+    put_text(
+        b,
+        title_rect.x,
+        title_rect.y,
+        title_rect.width,
+        &title,
+        style.fg(p.accent),
+    );
+    if interactive && directory {
+        rendered.navigator_search = title_rect;
+        if n.search_focused && title_rect.width > 3 {
+            rendered.cursor = text_editor::render(
+                b,
+                Rect::new(title_rect.x + 3, title_rect.y, title_rect.width - 3, 1),
+                &n.query,
+                style,
+            );
+        }
+    }
+    let body = Rect::new(
+        area.x,
+        title_rect.bottom(),
+        area.width,
+        area.bottom().saturating_sub(title_rect.bottom()),
+    );
+    if body.is_empty() || !interactive {
+        return rendered;
+    }
+    let hint = if stale {
+        Some("Selection changed · choose again".to_owned())
+    } else if rows.is_empty() {
+        Some(match &n.scope {
+            NavigatorScope::Directory => "No matching agents or terminals".into(),
+            NavigatorScope::Attention
+                if endpoints
+                    .iter()
+                    .any(|ep| ep.status == ClientEndpointStatus::Online) =>
+            {
+                "No pending agents".into()
+            }
+            NavigatorScope::Attention => "No live machines".into(),
+            NavigatorScope::Panes(_) => "Workspace unavailable or empty".into(),
+            NavigatorScope::Back(None) => "No previous pane".into(),
+            NavigatorScope::Back(Some(key)) => {
+                let endpoint = endpoints
+                    .iter()
+                    .find(|ep| ep.endpoint_id == key.endpoint_id);
+                let label = endpoint.map_or("?", |ep| ep.label.as_str());
+                let status = if endpoint.is_some_and(|ep| ep.status != ClientEndpointStatus::Online)
+                {
+                    "Offline"
+                } else {
+                    "Unavailable"
+                };
+                format!("{status} #{} @{label}", pane_suffix(&key.pane_id))
+            }
+        })
+    } else {
+        None
+    };
+    let hint_rows = u16::from(hint.is_some() && (rows.is_empty() || body.height > 1));
+    if let Some(hint) = hint.as_ref().filter(|_| hint_rows > 0) {
+        put_text(b, body.x, body.y, body.width, hint, style.fg(p.overlay0));
+    }
+    let view = Rect::new(
+        body.x,
+        body.y + hint_rows,
+        body.width,
+        body.height - hint_rows,
+    );
+    if view.is_empty() {
+        return rendered;
+    }
+    let viewport = usize::from(view.height);
+    let max = rows.len().saturating_sub(viewport);
+    let scroll = selected
+        .map_or(n.scroll, |index| {
+            n.scroll.clamp(index.saturating_sub(viewport - 1), index)
+        })
+        .min(max);
+    let track =
+        (max > 0 && view.width > 1).then(|| Rect::new(view.right() - 1, view.y, 1, view.height));
+    let width = view.width - u16::from(track.is_some());
+    // Reserve identical marker space for every row so mutable status and focus cannot
+    // make otherwise identical machine/pane/name strings appear distinguishable.
+    let marker_width = if width >= 12 { 4 } else { 0 };
+    let identity_width = width - marker_width;
+    let identities: Vec<_> = if directory {
+        Vec::new()
+    } else {
+        rows.iter()
+            .map(|row| scoped_row_identity(row, identity_width))
+            .collect()
+    };
+    let mut counts = HashMap::new();
+    for (identity, _) in &identities {
+        *counts.entry(identity.as_str()).or_insert(0usize) += 1;
+    }
+    for (offset, row) in rows.iter().skip(scroll).take(viewport).enumerate() {
+        let rect = Rect::new(view.x, view.y + offset as u16, width, 1);
+        let selected = selected == Some(scroll + offset);
+        let row_style = if selected {
+            style
+                .bg(p.accent)
+                .fg(contrast(p))
+                .add_modifier(Modifier::BOLD)
+        } else if row.stale {
+            style.fg(p.overlay0).add_modifier(Modifier::DIM)
+        } else {
+            style
+        };
+        let label = if directory {
+            format!(
+                "{:indent$}{}{}",
+                "",
+                if row.current { "◆ " } else { "" },
+                row.label,
+                indent = usize::from(row.depth)
+            )
+        } else {
+            let (identity, full) = &identities[scroll + offset];
+            if counts[identity.as_str()] > 1
+                || display_width(identity) > identity_width
+                || (!*full && matches!(n.scope, NavigatorScope::Back(_)))
+            {
+                rendered.navigator_confirm_rows.push(rect);
+            }
+            if marker_width > 0 {
+                let current = if row.current { "◆" } else { " " };
+                let status = row
+                    .status
+                    .map(|status| status_icon(status, crate::config::StatusIndicatorStyle::Symbols))
+                    .unwrap_or_default();
+                let status = if status.is_empty() { " " } else { status };
+                format!("{current} {status} {identity}")
+            } else {
+                identity.clone()
+            }
+        };
+        b.set_style(rect, row_style);
+        put_text(b, rect.x, rect.y, rect.width, &label, row_style);
+        rendered.navigator_rows.push((rect, row.target.clone()));
+    }
+    let metrics = crate::pane::ScrollMetrics {
+        offset_from_bottom: max - scroll,
+        max_offset_from_bottom: max,
+        viewport_rows: viewport,
+    };
+    if let Some(track) = track {
+        crate::ui::render_scrollbar_buffer(b, metrics, track, p.overlay0, p.overlay1, "▐");
+        rendered.navigator_scrollbar = track;
+    }
+    rendered.navigator_scroll_metrics = Some(metrics);
+    rendered
+}
+
+fn render_navigator_controls(
+    b: &mut Buffer,
+    area: Rect,
+    n: &ClientNavigatorOverlay,
+    workspace: Option<WorkspaceNavigationTarget>,
+    endpoints: &[ClientShellEndpoint],
+    exit_only: bool,
+    tight: bool,
+    p: &Palette,
+) -> Vec<(Rect, NavigatorControl)> {
+    let mut x = area.x;
+    let mut hits = Vec::new();
+    let compact = area.width < 32;
+    let wide = area.width >= 50;
+    let mut draw = |long, medium, short, control| {
+        let label = if wide {
+            long
+        } else if compact {
+            short
+        } else {
+            medium
+        };
+        let width = display_width(label);
+        if area.right().saturating_sub(x) < width {
+            return;
+        }
+        let rect = Rect::new(x, area.y, width, 1);
+        put_text(
+            b,
+            rect.x,
+            rect.y,
+            rect.width,
+            label,
+            Style::default()
+                .fg(p.accent)
+                .bg(p.panel_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        hits.push((rect, control));
+        x += width + 1;
+    };
+    if !wide || exit_only || n.search_focused {
+        draw(
+            if n.search_focused {
+                "Esc back"
+            } else {
+                "Esc close"
+            },
+            "Esc",
+            if tight || area.width < 3 { "×" } else { "Esc" },
+            NavigatorControl::Exit,
+        );
+    }
+    if exit_only || n.search_focused {
+        return hits;
+    }
+    draw("Attention n", "Attention", "n", NavigatorControl::Attention);
+    draw("Back r", "Back", "r", NavigatorControl::Back);
+    if let Some(workspace) = workspace {
+        if endpoints.iter().any(|endpoint| {
+            endpoint.status == ClientEndpointStatus::Online && workspace.matches_snapshot(endpoint)
+        }) {
+            draw(
+                "Panes p",
+                "Panes",
+                "p",
+                NavigatorControl::Panes(workspace.clone()),
+            );
+        }
+        draw("Info v", "Info", "v", NavigatorControl::Info(workspace));
+    }
+    if !matches!(n.scope, NavigatorScope::Directory) {
+        draw("All a", "All", "a", NavigatorControl::Directory);
+    }
+    if wide {
+        draw("Esc close", "Esc", "Esc", NavigatorControl::Exit);
+    }
+    hits
 }
 
 fn help_lines(

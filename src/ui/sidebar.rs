@@ -10,7 +10,7 @@ pub(crate) use self::tokens::{
     agent_rows as sidebar_agent_rows, space_rows as sidebar_space_rows, AgentTokenContext,
     ResolvedToken, ResolvedTokenKind, SpaceTokenContext,
 };
-use super::text::{display_width, truncate_end};
+use super::text::{clipped_context, display_width, truncate_end};
 use crate::app::state::Palette;
 use crate::app::AppState;
 use crate::detect::AgentState;
@@ -132,6 +132,7 @@ pub(crate) fn resolved_token_spans(
             ResolvedTokenKind::StateText(text)
             | ResolvedTokenKind::Machine(text)
             | ResolvedTokenKind::Workspace(text)
+            | ResolvedTokenKind::SpaceWorkspace(text)
             | ResolvedTokenKind::Tab(text)
             | ResolvedTokenKind::Pane(text)
             | ResolvedTokenKind::Agent(text)
@@ -236,15 +237,22 @@ pub(crate) fn resolved_token_spans(
                 truncate_end(text, budgets[index]),
                 apply_token_style(workspace_style, token.style),
             )),
+            ResolvedTokenKind::SpaceWorkspace(text) => spans.push(Span::styled(
+                clipped_context(text, budgets[index]).into_owned(),
+                apply_token_style(workspace_style, token.style),
+            )),
             ResolvedTokenKind::Agent(text) => spans.push(Span::styled(
                 truncate_end(text, budgets[index]),
                 apply_token_style(agent_style, token.style),
             )),
             ResolvedTokenKind::Machine(text)
             | ResolvedTokenKind::Tab(text)
-            | ResolvedTokenKind::Pane(text)
-            | ResolvedTokenKind::Branch(text) => spans.push(Span::styled(
+            | ResolvedTokenKind::Pane(text) => spans.push(Span::styled(
                 truncate_end(text, budgets[index]),
+                apply_token_style(secondary_style, token.style),
+            )),
+            ResolvedTokenKind::Branch(text) => spans.push(Span::styled(
+                clipped_context(text, budgets[index]).into_owned(),
                 apply_token_style(secondary_style, token.style),
             )),
             ResolvedTokenKind::GitStatus { ahead, behind } => {

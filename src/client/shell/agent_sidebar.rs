@@ -84,6 +84,7 @@ pub(super) fn render_agent_panel(
     config: &ClientShellConfig,
     selected: Option<&super::WorkspaceNavigationTarget>,
     agent_scroll: &mut usize,
+    pending: usize,
     hits: &mut ShellHitMap,
 ) {
     if !render_agent_panel_header(
@@ -91,6 +92,7 @@ pub(super) fn render_agent_panel(
         area,
         snapshot.agent_view_label.as_deref(),
         config,
+        pending,
         hits,
     ) {
         return;
@@ -132,6 +134,7 @@ pub(super) fn render_agent_panel_header(
     area: Rect,
     agent_view_label: Option<&str>,
     config: &ClientShellConfig,
+    pending: usize,
     hits: &mut ShellHitMap,
 ) -> bool {
     if area.height == 0 {
@@ -169,6 +172,30 @@ pub(super) fn render_agent_panel_header(
         sort_width,
         1,
     );
+    if pending > 0 {
+        let label = if pending > 99 {
+            "!99+".into()
+        } else {
+            format!("!{pending}")
+        };
+        let width = display_width(&label) as u16;
+        let x = sort_rect.x.saturating_sub(width + 1);
+        if x >= area.x.saturating_add(8) {
+            put_text(
+                buffer,
+                x,
+                sort_rect.y,
+                width,
+                &label,
+                Style::default()
+                    .fg(config.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            );
+            if config.mouse_capture {
+                hits.attention_button = Rect::new(x, sort_rect.y, width, 1);
+            }
+        }
+    }
     hits.agent_sort_toggle = if config.mouse_capture && agent_view_label.is_none() {
         sort_rect
     } else {

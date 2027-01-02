@@ -90,9 +90,10 @@ fn collapsed_workspace_jitter_remains_a_click() {
 }
 
 #[test]
-fn grouped_worktrees_render_parent_branch_and_indented_child() {
-    let config = ClientShellConfig::from_config(&Config::default());
-    let mut state = ClientShellState::new(config);
+fn worktree_rows_keep_alias_and_distinct_branch() {
+    let mut config = Config::default();
+    config.ui.sidebar_width = 34;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
     let mut snapshot = snapshot();
     snapshot.workspaces[0].worktree = Some(ClientShellWorktree {
         key: "repo".into(),
@@ -102,12 +103,12 @@ fn grouped_worktrees_render_parent_branch_and_indented_child() {
     snapshot.workspaces.push(ClientShellWorkspace {
         workspace_id: "ws_2".into(),
         active_tab_id: "tab_ws2".into(),
-        new_workspace_cwd: "/repo/feature".into(),
+        new_workspace_cwd: "/unrelated/terminal-cwd".into(),
         number: 2,
         label: "repo-feature".into(),
         custom_label: false,
         branch: Some("worktree/feature".into()),
-        git_ahead_behind: None,
+        git_ahead_behind: Some((712, 304)),
         tokens: Vec::new(),
         worktree: Some(ClientShellWorktree {
             key: "repo".into(),
@@ -132,16 +133,63 @@ fn grouped_worktrees_render_parent_branch_and_indented_child() {
         .join("\n");
     assert!(text.contains("main"));
     assert!(text.contains("└─"));
-    assert!(text.contains("feature"));
+    assert!(text.contains("repo-feature"));
+    assert!(text.contains("worktree/feature"));
+    assert!(!text.contains("terminal-cwd"));
+    assert!(!text.contains("↑712"));
+
+    let mut variants = state.snapshot.as_deref().unwrap().clone();
+    variants.workspaces[1].custom_label = true;
+    for (name, branch, expected_lines) in [
+        ("my-alias", Some("worktree/feature"), 2),
+        ("my-alias", Some("my-alias"), 1),
+        ("my-alias", None, 1),
+    ] {
+        variants.revision += 1;
+        variants.workspaces[1].label = name.into();
+        variants.workspaces[1].branch = branch.map(str::to_owned);
+        state.set_snapshot(Box::new(variants.clone()));
+        state.set_pane_surface(PaneSurfaceFrame {
+            projection_revision: variants.revision,
+            ..surface()
+        });
+        let frame = state.compose(106, 20).unwrap();
+        let child = state.hits.workspaces[1].rect;
+        assert_eq!(child.height, expected_lines);
+        cell_symbol_position(&frame, child, name);
+        if expected_lines == 2 {
+            assert_eq!(
+                cell_symbol_position(&frame, child, branch.unwrap()).1,
+                child.y + 1,
+            );
+        }
+    }
+
+    // Branch-only templates are useful even when there is no separate name token.
+    state.config.spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Branch]];
+    state.config.spaces.status_text = false;
+    state.config.spaces.pane_strip = false;
+    variants.revision += 1;
+    variants.workspaces[1].branch = Some("my-alias".into());
+    let revision = variants.revision;
+    state.set_snapshot(Box::new(variants));
+    state.set_pane_surface(PaneSurfaceFrame {
+        projection_revision: revision,
+        ..surface()
+    });
+    let frame = state.compose(106, 20).unwrap();
+    let child = state.hits.workspaces[1].rect;
+    cell_symbol_position(&frame, child, "my-alias");
+    state.config.spaces.rows = Config::default().ui.sidebar.spaces.rows;
 
     let mut replacement = (**state.snapshot.as_ref().expect("snapshot")).clone();
-    replacement.revision = 2;
+    replacement.revision += 1;
     replacement.focused_workspace_id = Some("ws_2".into());
     replacement.workspaces[0].focused = false;
     replacement.workspaces[1].focused = true;
     replacement.workspaces[1].agent_status = AgentStatus::Blocked;
     let mut replacement_surface = surface();
-    replacement_surface.projection_revision = 2;
+    replacement_surface.projection_revision = replacement.revision;
     state.collapsed_groups.insert("repo".into());
     state.set_snapshot(Box::new(replacement));
     state.set_pane_surface(replacement_surface);
@@ -1045,6 +1093,169 @@ fn send_space_status_messages(
                     .collect(),
             },
         );
+}
+
+#[test]
+fn narrow_space_budget_keeps_winner_and_overflow_targets() {
+    let mut projected = space_agent_snapshot();
+    let template = projected.panes[0].clone();
+    projected.panes = (1..=8)
+        .map(|number| ClientShellPane {
+            pane_id: format!("pane_{number}"),
+            focused: number == 1,
+            ..template.clone()
+        })
+        .collect();
+    projected.agents = vec![space_agent("pane_8", AgentStatus::Blocked, None, "omp")];
+    projected.workspaces[0].label = "重构工作树-服务Api".into();
+    projected.workspaces[0].branch = Some("worktree/feature/测试e\u{301}-branch-id".into());
+    projected.workspaces[0].agent_status = AgentStatus::Blocked;
+    projected.workspaces[0].git_ahead_behind = Some((992, 814));
+    let mut config = Config::default();
+    config.ui.sidebar_width = 18;
+    config.ui.sidebar_min_width = 12;
+    config.ui.status_indicators = crate::config::StatusIndicatorStyle::Symbols;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+
+    let frame = state.compose(106, 24).unwrap();
+    let workspace = state.hits.workspaces[0].rect;
+    let row = &frame.cells[usize::from(workspace.y) * usize::from(frame.width)..];
+    let first_line = &row[..usize::from(workspace.width)];
+    assert!(first_line.iter().any(|cell| cell.symbol == "务"));
+    assert!(first_line.windows(3).any(|cells| {
+        cells[0].symbol == "A" && cells[1].symbol == "p" && cells[2].symbol == "i"
+    }));
+    assert!(first_line.iter().any(|cell| cell.symbol == "×"));
+    assert!(frame_rows(&frame)[usize::from(workspace.y + 1)].contains("…e\u{301}-branch-id"));
+    let dots = &state.hits.workspace_pane_dots;
+    assert_eq!(dots.last().unwrap().2, "pane_8");
+    assert!(dots.len() < 6);
+    let (overflow, target) = &state.hits.workspace_pane_overflow[0];
+    assert!(target.matches(&ClientEndpointId::Local, "ws_1"));
+    let more = &row[usize::from(overflow.x)..usize::from(overflow.right())];
+    assert_eq!(
+        more.iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect::<String>(),
+        format!("+{}", 8 - dots.len()),
+    );
+    assert!(dots.iter().all(|(rect, _, _)| rect.right() <= overflow.x));
+
+    state.sidebar_width = 26;
+    state.compose(106, 24).unwrap();
+    assert_eq!(state.hits.workspace_pane_dots.len(), 6);
+    assert_eq!(state.hits.workspace_pane_dots[5].2, "pane_8");
+    state.sidebar_width = 12;
+    let frame = state.compose(106, 24).unwrap();
+    let workspace = state.hits.workspaces[0].rect;
+    cell_symbol_position(&frame, workspace, "×");
+    assert!(state.hits.workspace_pane_dots.is_empty());
+    assert!(state.hits.workspace_pane_overflow.is_empty());
+    assert!(state.hits.workspace_tab_badges.is_empty());
+
+    // 20 columns leave nine cells after the divider, inset, status and
+    // protected name: three dots, +5, the tab badge and their three gaps.
+    state.sidebar_width = 20;
+    let frame = state.compose(106, 24).unwrap();
+    let dots = &state.hits.workspace_pane_dots;
+    assert_eq!(
+        dots.iter()
+            .map(|(_, _, id)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["pane_1", "pane_2", "pane_8"],
+    );
+    let winner = dots[2].0;
+    let overflow = state.hits.workspace_pane_overflow[0].0;
+    let start = usize::from(overflow.y) * usize::from(frame.width) + usize::from(overflow.x);
+    assert_eq!(frame.cells[start].symbol, "+");
+    assert_eq!(frame.cells[start + 1].symbol, "5");
+    assert_eq!(state.hits.workspace_tab_badges.len(), 1);
+    let click = |rect: Rect| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::empty(),
+    };
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(click(winner))]);
+    assert!(matches!(
+        outcome.actions.as_slice(),
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::PaneFocus(target)
+                if target.pane_id == "pane_8")
+    ));
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(click(overflow))]);
+    assert!(outcome.actions.is_empty());
+    assert!(matches!(
+        state.overlay,
+        Some(ClientShellOverlay::Navigator(_))
+    ));
+
+    state.overlay = None;
+    let rows = std::mem::replace(
+        &mut state.config.spaces.rows,
+        vec![vec![crate::config::SpaceSidebarToken::Custom(
+            "missing".into(),
+        )]],
+    );
+    let frame = state.compose(106, 24).unwrap();
+    let workspace = state.hits.workspaces[0].rect;
+    cell_symbol_position(&frame, workspace, "omp");
+    assert!(state.hits.workspace_pane_dots.is_empty());
+    assert!(state.hits.workspace_pane_overflow.is_empty());
+    state.config.spaces.rows = rows;
+
+    state.sidebar_width = 26;
+    let mut more_panes = state.snapshot.as_deref().unwrap().clone();
+    more_panes.revision += 1;
+    let template = more_panes.panes[0].clone();
+    more_panes
+        .panes
+        .extend((9..=16).map(|number| ClientShellPane {
+            pane_id: format!("pane_{number}"),
+            focused: false,
+            ..template.clone()
+        }));
+    let revision = more_panes.revision;
+    state.set_snapshot(Box::new(more_panes));
+    state.set_pane_surface(PaneSurfaceFrame {
+        projection_revision: revision,
+        ..surface()
+    });
+    let frame = state.compose(106, 24).unwrap();
+    let overflow = state.hits.workspace_pane_overflow[0].0;
+    let start = usize::from(overflow.y) * usize::from(frame.width) + usize::from(overflow.x);
+    assert_eq!(overflow.width, 3);
+    assert_eq!(
+        frame.cells[start..start + 3]
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect::<String>(),
+        "+10",
+    );
+
+    state.config.spaces.pane_strip = false;
+    state.compose(106, 24).unwrap();
+    assert!(state.hits.workspace_pane_dots.is_empty());
+    assert!(state.hits.workspace_pane_overflow.is_empty());
+    assert_eq!(state.hits.workspace_tab_badges.len(), 1);
+    state.config.spaces.pane_strip = true;
+
+    let mut fewer_panes = state.snapshot.as_deref().unwrap().clone();
+    fewer_panes.agents.clear();
+    for (count, drawn) in [(6, 6), (1, 0)] {
+        fewer_panes.panes.truncate(count);
+        fewer_panes.revision += 1;
+        state.set_snapshot(Box::new(fewer_panes.clone()));
+        state.set_pane_surface(PaneSurfaceFrame {
+            projection_revision: fewer_panes.revision,
+            ..surface()
+        });
+        state.compose(106, 24).unwrap();
+        assert_eq!(state.hits.workspace_pane_dots.len(), drawn);
+        assert!(state.hits.workspace_pane_overflow.is_empty());
+    }
 }
 
 #[test]

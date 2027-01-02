@@ -23,10 +23,7 @@ pub(crate) fn render_tab_bar(
         .collect::<Vec<_>>();
     let desired_widths = tabs
         .iter()
-        .map(|tab| {
-            let label = tab_label(tab);
-            display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
-        })
+        .map(|tab| tab_width(display_width(&tab.label), display_width(tab_suffix(tab))))
         .collect::<Vec<_>>();
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
@@ -92,7 +89,6 @@ pub(crate) fn render_tab_bar(
     let mut first_visible = None;
     let mut last_visible = None;
     for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
-        let name = tab_label(tab);
         let desired = desired_widths[index];
         let remaining = tab_right.saturating_sub(x);
         let width = desired.min(remaining);
@@ -114,19 +110,22 @@ pub(crate) fn render_tab_bar(
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
-        let padding = width.saturating_sub(display_width(&name));
-        let left = padding / 2;
-        let text = format!(
-            "{empty:left$}{name}{empty:right_padding$}",
-            empty = "",
-            left = left as usize,
-            right_padding = padding.saturating_sub(left) as usize,
+        buffer.set_style(rect, style);
+        // The strip's overflow markers are drawn over the outside cells. Lay
+        // out the name and its suffix between them, within the same tab hit.
+        let left_marker = u16::from(index == *tab_scroll && index > 0);
+        let right_marker = u16::from(index + 1 < tabs.len() && width == remaining);
+        let text_area = Rect::new(
+            rect.x + left_marker,
+            rect.y,
+            width.saturating_sub(left_marker + right_marker),
+            1,
         );
-        put_text(buffer, rect.x, rect.y, rect.width, &text, style);
+        render_tab_label(buffer, text_area, tab, style);
         hits.tabs.push((rect, tab.tab_id.clone()));
         first_visible.get_or_insert(index);
         last_visible = Some(index);
-        x = x.saturating_add(width + 1);
+        x = x.saturating_add(width.saturating_add(1));
         if width < desired {
             break;
         }
@@ -196,7 +195,7 @@ pub(crate) fn render_tab_bar(
         let ellipsis_x = if hits.tab_scroll_right.width > 0 {
             hits.tab_scroll_right.x.saturating_sub(1)
         } else {
-            content.right().saturating_sub(1)
+            tab_right.saturating_sub(1)
         };
         put_text(
             buffer,
@@ -372,11 +371,73 @@ fn max_tab_scroll(widths: &[u16], available: u16) -> usize {
 }
 
 fn tab_label(tab: &ClientShellTab) -> String {
-    if tab.zoomed {
-        format!("{} Z", tab.label)
-    } else {
-        tab.label.clone()
+    format!("{}{}", tab.label, tab_suffix(tab))
+}
+
+fn tab_suffix(tab: &ClientShellTab) -> &'static str {
+    use crate::api::schema::AgentStatus;
+    match (tab.agent_status, tab.zoomed) {
+        (AgentStatus::Blocked, false) => " ×",
+        (AgentStatus::Blocked, true) => " × Z",
+        (AgentStatus::Done, false) => " ✓",
+        (AgentStatus::Done, true) => " ✓ Z",
+        (_, false) => "",
+        (_, true) => " Z",
     }
+}
+
+fn tab_width(label_width: u16, suffix_width: u16) -> u16 {
+    label_width
+        .saturating_add(suffix_width)
+        .saturating_add(4)
+        .max(MIN_TAB_WIDTH)
+}
+
+// The caller has already checked the label and zoom state for changes.
+pub(crate) fn tab_status_changes_width(previous: &ClientShellTab, next: &ClientShellTab) -> bool {
+    let previous_suffix = tab_suffix(previous);
+    let next_suffix = tab_suffix(next);
+    if previous_suffix == next_suffix {
+        return false;
+    }
+    let previous_width = display_width(previous_suffix);
+    let next_width = display_width(next_suffix);
+    if previous_width == next_width {
+        return false;
+    }
+    let label_width = display_width(&next.label);
+    tab_width(label_width, previous_width) != tab_width(label_width, next_width)
+}
+
+fn render_tab_label(buffer: &mut Buffer, area: Rect, tab: &ClientShellTab, style: Style) {
+    let name_width = display_width(&tab.label);
+    let suffix = tab_suffix(tab);
+    let suffix_width = display_width(suffix);
+    let full_width = name_width.saturating_add(suffix_width);
+    if full_width <= area.width {
+        let x = area.x + (area.width - full_width) / 2;
+        put_text(buffer, x, area.y, full_width, &tab_label(tab), style);
+        return;
+    }
+    // Drop the status before zoom if there's no room for even the first
+    // grapheme of the name plus the full suffix.
+    use unicode_segmentation::UnicodeSegmentation;
+    let first_width = tab.label.graphemes(true).next().map_or(0, display_width);
+    let suffix = if first_width.saturating_add(suffix_width) <= area.width {
+        suffix
+    } else if tab.zoomed && first_width.saturating_add(2) <= area.width {
+        " Z"
+    } else {
+        ""
+    };
+    let suffix_width = display_width(suffix);
+    let name_cells = area.width.saturating_sub(suffix_width);
+    let (suffix_x, _) = if name_cells == 0 {
+        (area.x, area.y)
+    } else {
+        buffer.set_stringn(area.x, area.y, &tab.label, usize::from(name_cells), style)
+    };
+    put_text(buffer, suffix_x, area.y, suffix_width, suffix, style);
 }
 
 #[cfg(test)]

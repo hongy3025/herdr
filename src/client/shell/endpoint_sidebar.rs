@@ -256,17 +256,6 @@ pub(super) fn render_expanded(
         crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
     hits.sidebar_section_divider =
         crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
-    put_text(
-        buffer,
-        workspace_area.x,
-        workspace_area.y,
-        workspace_area.width,
-        " machines",
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::BOLD),
-    );
-
     let empty_collapsed_groups = HashSet::new();
 
     enum Row {
@@ -410,6 +399,25 @@ pub(super) fn render_expanded(
     *state.workspace_scroll = metrics
         .max_offset_from_bottom
         .saturating_sub(metrics.offset_from_bottom);
+    let browsing_label = match rows.get(*state.workspace_scroll) {
+        Some(Row::Workspace { endpoint, .. }) if !body.is_empty() => {
+            state.endpoints[*endpoint].label.as_str()
+        }
+        _ => "machines",
+    };
+    if workspace_area.height > 0 {
+        let width = workspace_area.width.saturating_sub(1);
+        put_text(
+            buffer,
+            workspace_area.x.saturating_add(1),
+            workspace_area.y,
+            width,
+            &crate::ui::clipped_context(browsing_label, usize::from(width)),
+            Style::default()
+                .fg(palette.overlay0)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
     let mut y = body.y;
@@ -481,10 +489,11 @@ pub(super) fn render_expanded(
                     break;
                 }
                 let rect = Rect::new(body.x, y, content_width, height);
+                let indent = if rect.width < 18 { 1 } else { 2 }.min(rect.width);
                 let nested = Rect::new(
-                    rect.x.saturating_add(2),
+                    rect.x.saturating_add(indent),
                     rect.y,
-                    rect.width.saturating_sub(2),
+                    rect.width.saturating_sub(indent),
                     rect.height,
                 );
                 let endpoint_active = &endpoint.endpoint_id == state.active_endpoint_id;
@@ -528,6 +537,17 @@ pub(super) fn render_expanded(
                             rect,
                             endpoint.endpoint_id.clone(),
                             workspace_id,
+                        ));
+                    }
+                    if let Some(overflow) = widgets.pane_overflow {
+                        hits.workspace_pane_overflow.push((
+                            overflow,
+                            WorkspaceNavigationTarget::for_snapshot(
+                                &endpoint.endpoint_id,
+                                snapshot,
+                                endpoint.snapshot_generation,
+                                &workspace.workspace_id,
+                            ),
                         ));
                     }
                 }

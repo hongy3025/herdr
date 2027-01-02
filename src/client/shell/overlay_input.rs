@@ -1,3 +1,5 @@
+use super::aggregate_navigation::{navigator_workspace_target, NavigatorScope};
+use super::navigation_details::{NavigatorControl, PaneBinding};
 use super::*;
 
 impl ClientShellState {
@@ -268,36 +270,217 @@ impl ClientShellState {
     }
 
     pub(super) fn open_navigator_overlay(&mut self) {
+        self.set_navigator_scope(NavigatorScope::Directory);
+    }
+
+    fn set_navigator_scope(&mut self, scope: NavigatorScope) {
         let mut navigator = ClientNavigatorOverlay {
             query: TextEditor::default(),
             search_focused: false,
             selected: None,
             scroll: 0,
             filter: None,
+            scope,
+            details: None,
         };
         let rows =
             render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, &navigator);
-        navigator.selected = rows
-            .iter()
-            .find(|row| row.current)
-            .map(|row| row.target.clone());
+        navigator.selected = match navigator.scope {
+            NavigatorScope::Directory => rows.iter().find(|row| row.current),
+            NavigatorScope::Attention => rows.first(),
+            NavigatorScope::Panes(_) => {
+                rows.iter().find(|row| row.current).or_else(|| rows.first())
+            }
+            NavigatorScope::Back(_) => None,
+        }
+        .map(|row| row.target.clone());
         self.overlay = Some(ClientShellOverlay::Navigator(navigator));
+        self.clear_navigator_hits();
     }
 
-    pub(super) fn move_navigator_selection(&mut self, delta: isize) {
+    pub(super) fn open_attention(&mut self) {
+        self.set_navigator_scope(NavigatorScope::Attention);
+    }
+
+    pub(super) fn open_workspace_panes(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        workspace_id: &str,
+    ) {
+        if let Some(target) = self.navigation_target(endpoint_id, workspace_id) {
+            if self.navigation_target_valid(&target) {
+                self.set_navigator_scope(NavigatorScope::Panes(target));
+            }
+        }
+    }
+
+    fn open_navigator_back(&mut self) {
+        let selected = self
+            .previous_pane_choice()
+            .map(ClientNavigatorTarget::ScopedPane);
+        self.set_navigator_scope(NavigatorScope::Back(self.previous_pane_key().cloned()));
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            navigator.selected = selected;
+        }
+    }
+
+    pub(super) fn clear_navigator_hits(&mut self) {
+        if matches!(
+            self.chrome_drag,
+            Some(ClientChromeDrag::NavigatorScrollbar { .. })
+        ) {
+            self.chrome_drag = None;
+        }
+        self.hits.navigator_rows.clear();
+        self.hits.navigator_confirm_rows.clear();
+        self.hits.navigator_controls.clear();
+        self.hits.navigator_popup = Rect::default();
+        self.hits.navigator_search = Rect::default();
+        self.hits.navigator_scrollbar = Rect::default();
+        self.hits.navigator_scroll_metrics = None;
+    }
+
+    pub(super) fn focus_navigator_search(&mut self) {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
+        if navigator.details.is_some() {
+            return;
+        }
+        let from_scope = !matches!(navigator.scope, NavigatorScope::Directory);
+        if from_scope {
+            navigator.scope = NavigatorScope::Directory;
+            navigator.selected = None;
+            navigator.scroll = 0;
+        }
+        navigator.search_focused = true;
+        navigator.filter = None;
+        if from_scope {
+            self.clear_navigator_hits();
+        }
+    }
+
+    pub(super) fn dismiss_navigator(&mut self) {
+        if matches!(self.overlay, Some(ClientShellOverlay::Navigator(ref navigator)) if navigator.details.is_some())
+        {
+            self.dismiss_navigation_details();
+        } else {
+            self.overlay = None;
+            self.clear_navigator_hits();
+        }
+    }
+
+    pub(super) fn reject_unmapped_navigator_click(&mut self, outcome: &mut ClientShellInput) {
+        // A snapshot can invalidate the hit map while the old popup is still on screen.
+        // In that gap we cannot know which painted row the click was meant to select.
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            if navigator.details.is_none() && !matches!(navigator.scope, NavigatorScope::Directory)
+            {
+                navigator.selected = None;
+            }
+        }
+        outcome.repaint = true;
+    }
+
+    fn selected_navigator_workspace(&self) -> Option<WorkspaceNavigationTarget> {
+        let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_ref() else {
+            return None;
+        };
+        let rows =
+            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let index = super::aggregate_navigation::navigator_selected_index(&rows, navigator)?;
+        navigator_workspace_target(&self.endpoints, &rows[index].target)
+    }
+
+    pub(super) fn activate_navigator_control(
+        &mut self,
+        control: NavigatorControl,
+        outcome: &mut ClientShellInput,
+    ) {
+        match control {
+            NavigatorControl::Directory => self.open_navigator_overlay(),
+            NavigatorControl::Attention => self.open_attention(),
+            NavigatorControl::Panes(target) => {
+                if self.navigation_target_valid(&target) {
+                    self.set_navigator_scope(NavigatorScope::Panes(target));
+                }
+            }
+            NavigatorControl::Back => self.open_navigator_back(),
+            NavigatorControl::Info(target) => self.open_bound_workspace_info(target),
+            NavigatorControl::DismissDetails => self.dismiss_navigation_details(),
+            NavigatorControl::OpenDetails => self.accept_navigation_details(outcome),
+            NavigatorControl::Exit => {
+                if let Some(ClientShellOverlay::Navigator(navigator)) =
+                    self.overlay.as_mut().filter(|overlay| {
+                        matches!(overlay, ClientShellOverlay::Navigator(navigator) if navigator.search_focused)
+                    })
+                {
+                    navigator.search_focused = false;
+                } else {
+                    self.dismiss_navigator();
+                }
+            }
+        }
+        outcome.repaint = true;
+    }
+
+    pub(super) fn navigator_scope_visible(&self) -> bool {
+        self.last_composed_size.is_some()
+            && !self.navigator_below_minimum()
+            && self.hits.navigator_popup.height >= 2
+    }
+
+    fn navigator_below_minimum(&self) -> bool {
+        self.last_composed_size
+            .is_some_and(|(cols, rows)| cols < 16 || rows < 6)
+    }
+
+    pub(super) fn scroll_navigator_overlay(&mut self, delta: isize) {
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            if let Some(details) = navigator.details.as_mut() {
+                let max = self
+                    .hits
+                    .navigator_scroll_metrics
+                    .map_or(0, |metrics| metrics.max_offset_from_bottom);
+                details.scroll = details.scroll.saturating_add_signed(delta).min(max);
+                return;
+            }
+        }
+        self.move_navigator_selection(delta);
+    }
+
+    pub(super) fn move_navigator_selection(&mut self, delta: isize) {
+        if self.navigator_below_minimum() {
+            return;
+        }
+        let visible = self.navigator_scope_visible();
+        let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
+            return;
+        };
+        let directory = matches!(navigator.scope, NavigatorScope::Directory);
+        if !directory && !visible {
+            return;
+        }
         let rows =
             render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
         if rows.is_empty() {
-            navigator.selected = None;
+            if directory {
+                navigator.selected = None;
+            }
             return;
         }
-        let selected =
-            super::aggregate_navigation::navigator_selected_index(&rows, navigator).unwrap_or(0);
-        let next =
-            (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
+        let next = super::aggregate_navigation::navigator_selected_index(&rows, navigator)
+            .map_or_else(
+                || {
+                    if directory {
+                        0usize.saturating_add_signed(delta)
+                    } else {
+                        0
+                    }
+                },
+                |selected| selected.saturating_add_signed(delta),
+            )
+            .min(rows.len() - 1);
         navigator.selected = Some(rows[next].target.clone());
     }
 
@@ -305,6 +488,14 @@ impl ClientShellState {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
+        if let Some(details) = navigator.details.as_mut() {
+            let max = self
+                .hits
+                .navigator_scroll_metrics
+                .map_or(0, |metrics| metrics.max_offset_from_bottom);
+            details.scroll = scroll.min(max);
+            return;
+        }
         let rows =
             render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
         let viewport_rows = viewport_rows.max(1);
@@ -320,6 +511,9 @@ impl ClientShellState {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
+        if !matches!(navigator.scope, NavigatorScope::Directory) {
+            return;
+        }
         let rows =
             render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
         let Some(selected) =
@@ -350,21 +544,53 @@ impl ClientShellState {
         }
     }
 
-    pub(super) fn accept_navigator_selection(&mut self, outcome: &mut ClientShellInput) {
-        let target = self.overlay.as_ref().and_then(|overlay| match overlay {
-            ClientShellOverlay::Navigator(navigator) => {
-                let rows = render::client_navigator_rows(
-                    &self.endpoints,
-                    &self.active_endpoint_id,
-                    navigator,
-                );
-                super::aggregate_navigation::selected_navigator_target(&rows, navigator)
+    pub(super) fn click_navigator_row(
+        &mut self,
+        target: ClientNavigatorTarget,
+        outcome: &mut ClientShellInput,
+    ) {
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            if navigator.details.is_none() {
+                navigator.selected = Some(target);
+                self.accept_navigator_selection(outcome);
             }
-            _ => None,
-        });
-        let Some(target) = target else {
+        }
+    }
+
+    pub(super) fn accept_navigator_selection(&mut self, outcome: &mut ClientShellInput) {
+        if self.navigator_below_minimum() {
+            return;
+        }
+        let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_ref() else {
             return;
         };
+        if navigator.details.is_some() {
+            self.accept_navigation_details(outcome);
+            return;
+        }
+        let rows =
+            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let Some(index) = super::aggregate_navigation::navigator_selected_index(&rows, navigator)
+        else {
+            outcome.repaint |= !matches!(navigator.scope, NavigatorScope::Directory);
+            return;
+        };
+        let target = &rows[index].target;
+        let painted = self
+            .hits
+            .navigator_rows
+            .iter()
+            .find_map(|(rect, row)| (row == target).then_some(*rect));
+        if matches!(navigator.scope, NavigatorScope::Directory)
+            && (self.hits.navigator_constrained
+                || self
+                    .last_composed_size
+                    .is_some_and(|(cols, rows)| cols < 36 || rows < 11))
+            && painted.is_none()
+        {
+            return;
+        }
+        let target = target.clone();
         let activated = match target {
             ClientNavigatorTarget::Machine { endpoint_id } => {
                 self.activate_endpoint(endpoint_id, outcome)
@@ -385,6 +611,31 @@ impl ClientShellState {
                 ClientEndpointFocusTarget::Pane(pane_id),
                 outcome,
             ),
+            ClientNavigatorTarget::ScopedPane(choice) => {
+                if !self.navigator_scope_visible() {
+                    return;
+                }
+                let Some(rect) = painted else {
+                    return;
+                };
+                let binding = match navigator.scope {
+                    NavigatorScope::Directory => return,
+                    NavigatorScope::Attention => PaneBinding::Attention,
+                    NavigatorScope::Panes(_) => PaneBinding::Workspace,
+                    NavigatorScope::Back(_)
+                        if self.previous_pane_choice().as_ref() == Some(&choice) =>
+                    {
+                        PaneBinding::Back
+                    }
+                    NavigatorScope::Back(_) => return,
+                };
+                if self.hits.navigator_confirm_rows.contains(&rect) {
+                    self.open_bound_pane_identity(choice, binding);
+                    outcome.repaint = true;
+                    return;
+                }
+                self.open_pane_choice(&choice, outcome)
+            }
         };
         if activated {
             self.overlay = None;
@@ -747,6 +998,27 @@ impl ClientShellState {
         }
         if matches!(self.overlay, Some(ClientShellOverlay::Navigator(_))) {
             let (code, modifiers) = crate::config::normalize_key_combo((key.code, key.modifiers));
+            if matches!(
+                self.overlay,
+                Some(ClientShellOverlay::Navigator(ClientNavigatorOverlay {
+                    details: Some(_),
+                    ..
+                }))
+            ) {
+                match code {
+                    KeyCode::Esc => self.dismiss_navigation_details(),
+                    KeyCode::Enter => self.accept_navigation_details(outcome),
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_navigator_overlay(-1),
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_navigator_overlay(1),
+                    KeyCode::PageUp => self.scroll_navigator_overlay(-8),
+                    KeyCode::PageDown => self.scroll_navigator_overlay(8),
+                    KeyCode::Home => self.scroll_navigator_to(0, 0),
+                    KeyCode::End => self.scroll_navigator_to(usize::MAX, 0),
+                    _ => return,
+                }
+                outcome.repaint = true;
+                return;
+            }
             let search_focused = matches!(
                 self.overlay,
                 Some(ClientShellOverlay::Navigator(ClientNavigatorOverlay {
@@ -796,6 +1068,31 @@ impl ClientShellState {
                 }
                 return;
             }
+            let scoped = matches!(
+                self.overlay,
+                Some(ClientShellOverlay::Navigator(ref navigator))
+                    if !matches!(navigator.scope, NavigatorScope::Directory)
+            );
+            if modifiers.is_empty() {
+                let control = match code {
+                    KeyCode::Char('n') => Some(NavigatorControl::Attention),
+                    KeyCode::Char('r') => Some(NavigatorControl::Back),
+                    KeyCode::Char('p') => self
+                        .selected_navigator_workspace()
+                        .map(NavigatorControl::Panes),
+                    KeyCode::Char('v') => self
+                        .selected_navigator_workspace()
+                        .map(NavigatorControl::Info),
+                    KeyCode::Char('a') | KeyCode::Backspace if scoped => {
+                        Some(NavigatorControl::Directory)
+                    }
+                    _ => None,
+                };
+                if let Some(control) = control {
+                    self.activate_navigator_control(control, outcome);
+                    return;
+                }
+            }
             if matches!(code, KeyCode::Left | KeyCode::Right) && modifiers.is_empty() {
                 self.move_navigator_workspace(code == KeyCode::Right);
                 outcome.repaint = true;
@@ -811,6 +1108,13 @@ impl ClientShellState {
                 return;
             }
             if code == KeyCode::Home && modifiers.is_empty() {
+                if scoped {
+                    if self.navigator_scope_visible() {
+                        self.scroll_navigator_to(0, 1);
+                        outcome.repaint = true;
+                    }
+                    return;
+                }
                 if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
                     navigator.selected = None;
                     navigator.scroll = 0;
@@ -819,6 +1123,9 @@ impl ClientShellState {
                 return;
             }
             if matches!(code, KeyCode::End | KeyCode::Char('G')) && modifiers.is_empty() {
+                if scoped && !self.navigator_scope_visible() {
+                    return;
+                }
                 let last = self.overlay.as_ref().and_then(|overlay| match overlay {
                     ClientShellOverlay::Navigator(navigator) => render::client_navigator_rows(
                         &self.endpoints,
@@ -843,10 +1150,7 @@ impl ClientShellState {
                 && key.generated_text.is_none()
                 && key.shifted_codepoint.is_none();
             if !shifted_without_evidence && crate::input::keybind_help_text_char(key) == Some('/') {
-                if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
-                    navigator.search_focused = true;
-                    navigator.filter = None;
-                }
+                self.focus_navigator_search();
                 outcome.repaint = true;
                 return;
             }
@@ -857,6 +1161,21 @@ impl ClientShellState {
             }
             if matches!(code, KeyCode::Up | KeyCode::Char('k')) && modifiers.is_empty() {
                 self.move_navigator_selection(-1);
+                outcome.repaint = true;
+                return;
+            }
+            if scoped && modifiers.is_empty() && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
+            {
+                let viewport =
+                    self.hits
+                        .navigator_scroll_metrics
+                        .map_or(1, |metrics| metrics.viewport_rows) as isize;
+                let delta = if code == KeyCode::PageUp {
+                    -viewport
+                } else {
+                    viewport
+                };
+                self.move_navigator_selection(delta);
                 outcome.repaint = true;
                 return;
             }
@@ -877,6 +1196,9 @@ impl ClientShellState {
                 KeyCode::Char('d') if modifiers.is_empty() => Some(ClientNavigatorFilter::Done),
                 _ => None,
             } {
+                if scoped {
+                    self.open_navigator_overlay();
+                }
                 if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
                     navigator.query.clear();
                     navigator.filter = Some(filter);

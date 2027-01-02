@@ -771,6 +771,33 @@ async fn run_client_loop(
             }
         }
         let now = std::time::Instant::now();
+        if state.update_pane_navigation(
+            &write_stream,
+            pending_activation.is_some() || scheduled_activation.is_some(),
+            now,
+        ) {
+            if let Some(frame) = state
+                .shell
+                .as_mut()
+                .and_then(|shell| shell.compose(state.reported_size.0, state.reported_size.1))
+            {
+                state.present_frozen_chrome(frame);
+            }
+        }
+        if scheduled_activation.is_none() {
+            cancel_unissued_pane_focus(&mut state, &mut write_stream, &mut pending_activation);
+        }
+        if let Some(endpoint_id) = state
+            .shell
+            .as_mut()
+            .and_then(shell::ClientShellState::take_pane_jump_selection)
+        {
+            if endpoint_catalog.select_endpoint(&endpoint_id) {
+                if let Err(error) = endpoint_catalog.store_selection() {
+                    warn!(%error, "failed to persist desired endpoint selection");
+                }
+            }
+        }
         while let Some(event) = power_monitor.try_recv() {
             if supervisors.host_power_event(event, now) {
                 write_stream.resume_health(now);
@@ -863,40 +890,21 @@ async fn run_client_loop(
                             store_reported_cell_size(&reported_cell_size, width_px, height_px);
                         }
                     }
-                    let image_target = state
-                        .shell
-                        .as_ref()
-                        .and_then(|shell| shell.clipboard_image_target());
-                    if let Some(target) = image_target.clone() {
-                        if should_bridge_clipboard_image_paste(
-                            &data,
-                            image_bridge_active,
-                            state.remote_image_paste_key,
-                        ) {
-                            if let Some(image) = crate::platform::read_clipboard_image() {
-                                write_remote_image_to_server(
-                                    &mut write_stream,
-                                    target,
-                                    image,
-                                    "clipboard paste",
-                                )?;
-                                continue;
-                            }
-                            info!(
-                                "clipboard image paste trigger received, but local clipboard has no image"
-                            );
-                        }
-                        if let Some(image) =
-                            read_image_file_from_terminal_drop(&data, image_bridge_active)
-                        {
-                            write_remote_image_to_server(
-                                &mut write_stream,
-                                target,
-                                image,
-                                "file drop",
-                            )?;
-                            continue;
-                        }
+                    if try_shell_clipboard_image(
+                        &state,
+                        &mut write_stream,
+                        image_bridge_active,
+                        || {
+                            should_bridge_clipboard_image_paste(
+                                &data,
+                                image_bridge_active,
+                                state.remote_image_paste_key,
+                            )
+                        },
+                        crate::platform::read_clipboard_image,
+                        || read_image_file_from_terminal_drop(&data, image_bridge_active),
+                    )? {
+                        continue;
                     }
                     let events = crate::raw_input::parse_framed_input(&data);
                     if events.iter().any(|event| {
@@ -1188,40 +1196,21 @@ async fn run_client_loop(
                             false,
                         );
                     }
-                    let image_target = state
-                        .shell
-                        .as_ref()
-                        .and_then(|shell| shell.clipboard_image_target());
-                    if let Some(target) = image_target.clone() {
-                        if should_bridge_clipboard_image_events(
-                            &events,
-                            image_bridge_active,
-                            state.remote_image_paste_key,
-                        ) {
-                            if let Some(image) = crate::platform::read_clipboard_image() {
-                                write_remote_image_to_server(
-                                    &mut write_stream,
-                                    target,
-                                    image,
-                                    "clipboard paste",
-                                )?;
-                                continue;
-                            }
-                            info!(
-                                "clipboard image paste trigger received, but local clipboard has no image"
-                            );
-                        }
-                        if let Some(image) =
-                            read_image_file_from_client_events(&events, image_bridge_active)
-                        {
-                            write_remote_image_to_server(
-                                &mut write_stream,
-                                target,
-                                image,
-                                "file drop",
-                            )?;
-                            continue;
-                        }
+                    if try_shell_clipboard_image(
+                        &state,
+                        &mut write_stream,
+                        image_bridge_active,
+                        || {
+                            should_bridge_clipboard_image_events(
+                                &events,
+                                image_bridge_active,
+                                state.remote_image_paste_key,
+                            )
+                        },
+                        crate::platform::read_clipboard_image,
+                        || read_image_file_from_client_events(&events, image_bridge_active),
+                    )? {
+                        continue;
                     }
                     let (outcome, frame) = {
                         let shell = state.shell.as_mut().expect("checked shell mode");
@@ -1388,6 +1377,15 @@ async fn run_client_loop(
                         crate::protocol::endpoint::AGENT_VIEW_PROJECTION_CAPABILITY,
                     );
                     let frame = state.shell.as_mut().and_then(|shell| {
+                        // Keep the old snapshot for offline display only. Online is restored by
+                        // this generation's first snapshot (and, if selected, its surface).
+                        if shell.endpoint_has_snapshot(&endpoint_id) {
+                            shell.set_endpoint_status(
+                                &endpoint_id,
+                                endpoint::ClientEndpointStatus::Reconnecting,
+                            );
+                            shell.pane_jump_target_unavailable(&endpoint_id);
+                        }
                         shell.set_endpoint_methods_for(&endpoint_id, Some(negotiation.methods()));
                         shell.set_endpoint_agent_view_projection_supported(
                             &endpoint_id,
@@ -1427,11 +1425,19 @@ async fn run_client_loop(
                 target,
                 force,
             } => {
-                if !endpoint_catalog.select_endpoint(&endpoint_id) {
-                    continue;
-                }
-                if let Err(error) = endpoint_catalog.store_selection() {
-                    warn!(%error, "failed to persist desired endpoint selection");
+                // A failed/cancelled scoped pane request must not become the reconnect
+                // destination. Remember its machine only when pane input really commits.
+                if target
+                    .as_ref()
+                    .and_then(shell::ClientEndpointFocusTarget::pane_jump_id)
+                    .is_none()
+                {
+                    if !endpoint_catalog.select_endpoint(&endpoint_id) {
+                        continue;
+                    }
+                    if let Err(error) = endpoint_catalog.store_selection() {
+                        warn!(%error, "failed to persist desired endpoint selection");
+                    }
                 }
                 begin_endpoint_activation(
                     &mut state,
@@ -1487,6 +1493,16 @@ async fn run_client_loop(
                 let activation_message = pending_activation
                     .as_ref()
                     .is_some_and(|pending| pending.accepts_endpoint(&endpoint_id, generation));
+                // Synchronization has installed this owner by the final effects fence. Keep
+                // its projection current for a scoped jump without opening its input lane.
+                let activation_projection_pending = activation_message
+                    && !(state
+                        .shell
+                        .as_ref()
+                        .is_some_and(shell::ClientShellState::pane_jump_blocks_input)
+                        && pending_activation.as_ref().is_some_and(|pending| {
+                            pending.allows_live_projection(&endpoint_id, generation)
+                        }));
                 let command_response = match message.as_ref() {
                     ServerMessage::ClientShellEndpointResponseChunk {
                         boot_id,
@@ -1545,7 +1561,7 @@ async fn run_client_loop(
                         )));
                     }
                     ServerMessage::PaneSurface(surface) => {
-                        if activation_message {
+                        if activation_projection_pending {
                             let progress = pending_activation.as_mut().map(|pending| {
                                 pending.receive_surface(&endpoint_id, generation, surface)
                             });
@@ -2182,8 +2198,8 @@ async fn run_client_loop(
                                 )));
                             }
                         };
-                        let projection_pending = activation_message;
-                        let activation_progress = activation_message
+                        let projection_pending = activation_projection_pending;
+                        let activation_progress = projection_pending
                             .then(|| {
                                 pending_activation.as_mut().map(|pending| {
                                     pending.receive_snapshot(&endpoint_id, generation, &snapshot)
@@ -2241,6 +2257,11 @@ async fn run_client_loop(
                             && needs_surface
                             && pending_activation.is_none()
                             && state.deferred_local_activation.is_none()
+                            && (write_stream.active_id() == &selected_endpoint
+                                || !state
+                                    .shell
+                                    .as_ref()
+                                    .is_some_and(|shell| shell.pane_jump_blocks_input()))
                         {
                             scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
                                 endpoint_id: selected_endpoint,

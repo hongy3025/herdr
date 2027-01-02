@@ -1,7 +1,15 @@
 //! Endpoint-qualified rows shared by aggregate navigation surfaces.
 
 use super::*;
-use crate::protocol::ClientShellAgent;
+use crate::protocol::{ClientShellAgent, ClientShellPane, ClientShellTab};
+
+#[derive(Debug)]
+pub(super) enum NavigatorScope {
+    Directory,
+    Attention,
+    Panes(WorkspaceNavigationTarget),
+    Back(Option<PaneKey>),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct CachedEndpointSnapshot<'a> {
@@ -280,6 +288,62 @@ pub(super) fn navigator_rows(
     active_endpoint_id: &ClientEndpointId,
     navigator: &ClientNavigatorOverlay,
 ) -> Vec<ClientNavigatorRow> {
+    match &navigator.scope {
+        NavigatorScope::Directory => {}
+        NavigatorScope::Attention => {
+            return super::attention::attention_rows(endpoints)
+                .into_iter()
+                .filter_map(|row| {
+                    let mut candidate = scoped_pane_row(
+                        &endpoints[row.endpoint.endpoint_index],
+                        row.endpoint.endpoint_index,
+                        row.endpoint.snapshot,
+                        row.workspace?,
+                        row.tab?,
+                        row.pane,
+                        Some(row.agent),
+                    )?;
+                    candidate.current &= row.endpoint.endpoint_id == active_endpoint_id;
+                    Some(candidate)
+                })
+                .collect();
+        }
+        NavigatorScope::Panes(scope) => {
+            let mut rows = workspace_pane_rows(endpoints, scope);
+            if &scope.endpoint_id != active_endpoint_id {
+                for row in &mut rows {
+                    row.current = false;
+                }
+            }
+            return rows;
+        }
+        NavigatorScope::Back(Some(key)) => {
+            return endpoints
+                .iter()
+                .enumerate()
+                .find_map(|(index, endpoint)| {
+                    let snapshot = endpoint.snapshot.as_deref()?;
+                    if endpoint.endpoint_id != key.endpoint_id || snapshot.boot_id != key.boot_id {
+                        return None;
+                    }
+                    let pane = snapshot
+                        .panes
+                        .iter()
+                        .find(|pane| pane.pane_id == key.pane_id)?;
+                    let agent = snapshot
+                        .agents
+                        .iter()
+                        .find(|agent| agent.pane_id == key.pane_id);
+                    let mut candidate = scoped_pane_row_for(endpoints, index, pane, agent)?;
+                    candidate.current &= &endpoint.endpoint_id == active_endpoint_id;
+                    Some(candidate)
+                })
+                .into_iter()
+                .collect();
+        }
+        NavigatorScope::Back(None) => return Vec::new(),
+    }
+
     let query = navigator.query.trim().to_lowercase();
     let filter = |status| match navigator.filter {
         Some(ClientNavigatorFilter::Blocked) => status == crate::api::schema::AgentStatus::Blocked,
@@ -464,19 +528,206 @@ pub(super) fn navigator_rows(
     rows
 }
 
+pub(super) struct WorkspacePane<'a> {
+    pub(super) index: usize,
+    pub(super) endpoint: &'a ClientShellEndpoint,
+    pub(super) snapshot: &'a ClientShellSnapshot,
+    pub(super) workspace: &'a ClientShellWorkspace,
+    pub(super) tab: &'a ClientShellTab,
+    pub(super) pane: &'a ClientShellPane,
+    pub(super) agent: Option<&'a ClientShellAgent>,
+}
+
+pub(super) fn visit_workspace_panes<'a>(
+    endpoints: &'a [ClientShellEndpoint],
+    scope: &WorkspaceNavigationTarget,
+    mut visit: impl FnMut(WorkspacePane<'a>),
+) {
+    let Some((index, endpoint)) = endpoints.iter().enumerate().find(|(_, endpoint)| {
+        endpoint.status == ClientEndpointStatus::Online && scope.matches_snapshot(endpoint)
+    }) else {
+        return;
+    };
+    let Some(snapshot) = endpoint.snapshot.as_deref() else {
+        return;
+    };
+    let Some(workspace) = snapshot
+        .workspaces
+        .iter()
+        .find(|ws| ws.workspace_id == scope.workspace_id)
+    else {
+        return;
+    };
+    let agents: HashMap<_, _> = snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.workspace_id == scope.workspace_id)
+        .map(|agent| (agent.pane_id.as_str(), agent))
+        .collect();
+    let mut panes_by_tab = HashMap::<_, Vec<_>>::new();
+    for pane in snapshot
+        .panes
+        .iter()
+        .filter(|pane| pane.workspace_id == scope.workspace_id)
+    {
+        panes_by_tab
+            .entry(pane.tab_id.as_str())
+            .or_default()
+            .push(pane);
+    }
+    for tab in snapshot
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == scope.workspace_id)
+    {
+        if let Some(panes) = panes_by_tab.remove(tab.tab_id.as_str()) {
+            for pane in panes {
+                visit(WorkspacePane {
+                    index,
+                    endpoint,
+                    snapshot,
+                    workspace,
+                    tab,
+                    pane,
+                    agent: agents.get(pane.pane_id.as_str()).copied(),
+                });
+            }
+        }
+    }
+}
+
+pub(super) fn workspace_pane_rows(
+    endpoints: &[ClientShellEndpoint],
+    scope: &WorkspaceNavigationTarget,
+) -> Vec<ClientNavigatorRow> {
+    let mut rows = Vec::new();
+    visit_workspace_panes(endpoints, scope, |item| {
+        if let Some(row) = scoped_pane_row(
+            item.endpoint,
+            item.index,
+            item.snapshot,
+            item.workspace,
+            item.tab,
+            item.pane,
+            item.agent,
+        ) {
+            rows.push(row);
+        }
+    });
+    rows
+}
+
+fn scoped_pane_row_for(
+    endpoints: &[ClientShellEndpoint],
+    index: usize,
+    pane: &ClientShellPane,
+    agent: Option<&ClientShellAgent>,
+) -> Option<ClientNavigatorRow> {
+    let endpoint = &endpoints[index];
+    let snapshot = endpoint.snapshot.as_deref()?;
+    let workspace = snapshot
+        .workspaces
+        .iter()
+        .find(|ws| ws.workspace_id == pane.workspace_id)?;
+    let tab = snapshot
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pane.tab_id && tab.workspace_id == pane.workspace_id)?;
+    scoped_pane_row(endpoint, index, snapshot, workspace, tab, pane, agent)
+}
+
+fn scoped_pane_row(
+    endpoint: &ClientShellEndpoint,
+    index: usize,
+    snapshot: &ClientShellSnapshot,
+    workspace: &ClientShellWorkspace,
+    tab: &ClientShellTab,
+    pane: &ClientShellPane,
+    agent: Option<&ClientShellAgent>,
+) -> Option<ClientNavigatorRow> {
+    let choice = PaneChoice::new(endpoint, pane)?;
+    let name = agent.and_then(|agent| agent.name.as_deref());
+    let kind = agent.and_then(|agent| agent.agent.as_deref().or(agent.display_agent.as_deref()));
+    let pane_suffix = super::navigation_details::pane_suffix(&pane.pane_id);
+    Some(ClientNavigatorRow {
+        depth: 0,
+        label: name
+            .or(pane.label.as_deref())
+            .or(kind)
+            .unwrap_or("shell")
+            .into(),
+        meta: format!(
+            "@{}[{}] · {} / {} · #{}",
+            endpoint.label,
+            index + 1,
+            workspace.label,
+            tab.label,
+            pane.pane_id
+        ),
+        detail: format!("@{} #{pane_suffix}", index + 1),
+        agent: kind.map(str::to_owned),
+        status: agent.map(|agent| agent.agent_status),
+        stale: false,
+        current: snapshot.focused_pane_id.as_deref() == Some(pane.pane_id.as_str()),
+        target: ClientNavigatorTarget::ScopedPane(choice),
+    })
+}
+
+pub(super) fn navigator_workspace_target(
+    endpoints: &[ClientShellEndpoint],
+    target: &ClientNavigatorTarget,
+) -> Option<WorkspaceNavigationTarget> {
+    let (endpoint_id, workspace_id) = match target {
+        ClientNavigatorTarget::Machine { .. } => return None,
+        ClientNavigatorTarget::Workspace {
+            endpoint_id,
+            workspace_id,
+        } => {
+            let endpoint = endpoints
+                .iter()
+                .find(|endpoint| &endpoint.endpoint_id == endpoint_id)?;
+            return WorkspaceNavigationTarget::from_endpoint(endpoint, workspace_id);
+        }
+        ClientNavigatorTarget::Pane {
+            endpoint_id,
+            pane_id,
+        } => {
+            let endpoint = endpoints
+                .iter()
+                .find(|endpoint| &endpoint.endpoint_id == endpoint_id)?;
+            let pane = endpoint
+                .snapshot
+                .as_deref()?
+                .panes
+                .iter()
+                .find(|pane| &pane.pane_id == pane_id)?;
+            return WorkspaceNavigationTarget::from_endpoint(endpoint, &pane.workspace_id);
+        }
+        ClientNavigatorTarget::ScopedPane(choice) => {
+            (&choice.key.endpoint_id, &choice.workspace_id)
+        }
+    };
+    let endpoint = endpoints
+        .iter()
+        .find(|endpoint| &endpoint.endpoint_id == endpoint_id)?;
+    WorkspaceNavigationTarget::from_endpoint(endpoint, workspace_id)
+}
+
 pub(super) fn navigator_selected_index(
     rows: &[ClientNavigatorRow],
     navigator: &ClientNavigatorOverlay,
 ) -> Option<usize> {
     match navigator.selected.as_ref() {
         Some(target) => rows.iter().position(|row| row.target == *target),
-        None => rows
+        None if matches!(navigator.scope, NavigatorScope::Directory) => rows
             .iter()
             .position(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
             .or_else(|| (!rows.is_empty()).then_some(0)),
+        None => None,
     }
 }
 
+#[cfg(test)]
 pub(super) fn selected_navigator_target(
     rows: &[ClientNavigatorRow],
     navigator: &ClientNavigatorOverlay,

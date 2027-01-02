@@ -25,6 +25,7 @@ pub(crate) struct WinnerAgent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkspaceAgentSummary {
     pub winner: Option<WinnerAgent>,
+    pub winner_dot_index: Option<usize>,
     pub pane_dots: Vec<PaneDot>,
     pub other_tabs_attention: Option<AgentStatus>,
 }
@@ -122,6 +123,9 @@ pub(crate) fn workspace_summaries(
             .winner
             .as_ref()
             .is_some_and(|winner| winner.pane_id == pane.pane_id);
+        if winner {
+            summary.winner_dot_index = Some(summary.pane_dots.len());
+        }
         summary.pane_dots.push(PaneDot {
             pane_id: pane.pane_id.clone(),
             status: agent_statuses.get(pane.pane_id.as_str()).copied(),

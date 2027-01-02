@@ -98,6 +98,13 @@ pub(super) enum ClientMobileTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    Scope(super::mobile::MobileScope),
+    WorkspaceInfo(WorkspaceNavigationTarget),
+    ScopedPane {
+        choice: PaneChoice,
+        confirm: bool,
+    },
+    Unavailable,
     ContextAction {
         section: MobileContextSection,
         action: ClientContextMenuAction,
@@ -116,6 +123,7 @@ pub(super) struct ShellHitMap {
     pub(super) machines: Vec<MachineHit>,
     pub(super) workspaces: Vec<WorkspaceHit>,
     pub(super) workspace_pane_dots: Vec<(Rect, ClientEndpointId, String)>,
+    pub(super) workspace_pane_overflow: Vec<(Rect, WorkspaceNavigationTarget)>,
     pub(super) workspace_tab_badges: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) workspace_body: Rect,
     pub(super) workspace_scrollbar: Rect,
@@ -133,6 +141,7 @@ pub(super) struct ShellHitMap {
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
+    pub(super) attention_button: Rect,
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
@@ -154,6 +163,9 @@ pub(super) struct ShellHitMap {
     pub(super) navigator_popup: Rect,
     pub(super) navigator_search: Rect,
     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
+    pub(super) navigator_controls: Vec<(Rect, super::navigation_details::NavigatorControl)>,
+    pub(super) navigator_confirm_rows: Vec<Rect>,
+    pub(super) navigator_constrained: bool,
     pub(super) navigator_scrollbar: Rect,
     pub(super) navigator_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) worktree_search: Rect,
@@ -172,6 +184,7 @@ pub(super) struct ShellHitMap {
     pub(super) release_notes_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) release_notes_max_scroll: usize,
     pub(super) agent_recap_max_scroll: usize,
+    pub(super) pane_jump_accept: Rect,
 }
 
 #[derive(Clone)]
@@ -380,6 +393,7 @@ pub(super) enum ClientNavigatorTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    ScopedPane(PaneChoice),
 }
 
 #[derive(Clone, Debug)]
@@ -402,6 +416,8 @@ pub(super) struct ClientNavigatorOverlay {
     pub(super) selected: Option<ClientNavigatorTarget>,
     pub(super) scroll: usize,
     pub(super) filter: Option<ClientNavigatorFilter>,
+    pub(super) scope: super::aggregate_navigation::NavigatorScope,
+    pub(super) details: Option<super::navigation_details::NavigatorDetails>,
 }
 
 #[derive(Debug)]
@@ -662,6 +678,7 @@ impl ClientShellOverlay {
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
     Generic,
+    PaneJump,
     ProductAnnouncementDismiss {
         version: String,
         id: String,
@@ -930,6 +947,7 @@ pub(crate) struct ClientShellState {
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
     pub(super) mobile_menu: ClientMobileMenu,
+    pub(super) mobile_navigation: super::mobile::MobileNavigation,
     pub(super) mobile_switcher_scroll: usize,
     pub(super) reveal_focused_workspace: bool,
     pub(super) reveal_mobile_workspace: bool,
@@ -952,6 +970,7 @@ pub(crate) struct ClientShellState {
     pub(super) reveal_navigation_workspace: bool,
     pub(super) overlay: Option<ClientShellOverlay>,
     pub(super) previous_pane_id: Option<String>,
+    pub(super) pane_navigation: super::pane_navigation::PaneNavigation,
     pub(super) pane_mouse_gesture: Option<ClientPaneMouseGesture>,
     pub(super) link_hover: Option<super::link_hover::LinkHover>,
     pub(super) url_click_consumes_until_up: bool,
@@ -1040,6 +1059,15 @@ pub(super) struct WorkspaceEntry {
 }
 
 impl ClientShellState {
+    pub(super) fn invalidate_hits(&mut self) {
+        let navigator_constrained = self.hits.navigator_constrained
+            && matches!(self.overlay, Some(ClientShellOverlay::Navigator(_)));
+        self.hits = ShellHitMap {
+            navigator_constrained,
+            ..ShellHitMap::default()
+        };
+    }
+
     pub(crate) fn new(mut config: ClientShellConfig) -> Self {
         let preferences = config.preferences.clone();
         let local_config_diagnostic = config.startup_config_diagnostic.take();
@@ -1108,6 +1136,7 @@ impl ClientShellState {
             pending_agent_reveal: None,
             tab_scroll: 0,
             mobile_menu: ClientMobileMenu::default(),
+            mobile_navigation: Default::default(),
             mobile_switcher_scroll: 0,
             reveal_focused_workspace: true,
             reveal_mobile_workspace: false,
@@ -1128,6 +1157,7 @@ impl ClientShellState {
             reveal_navigation_workspace: false,
             overlay,
             previous_pane_id: None,
+            pane_navigation: Default::default(),
             pane_mouse_gesture: None,
             link_hover: None,
             url_click_consumes_until_up: false,
@@ -1286,7 +1316,7 @@ impl ClientShellState {
     }
 
     pub(super) fn reset_endpoint_projection(&mut self) {
-        self.hits = ShellHitMap::default();
+        self.invalidate_hits();
         self.pane_surface = None;
         self.pending_pane_surface = None;
         self.input_leases = ClientInputLeases::default();
@@ -1298,6 +1328,7 @@ impl ClientShellState {
         self.agent_scroll = 0;
         self.tab_scroll = 0;
         self.mobile_menu = ClientMobileMenu::default();
+        self.mobile_navigation = Default::default();
         self.mobile_switcher_scroll = 0;
         self.reveal_focused_workspace = true;
         self.reveal_mobile_workspace = false;
@@ -1426,7 +1457,7 @@ impl ClientShellState {
                 .as_ref()
                 .is_none_or(|surface| surface.projection_revision != snapshot.revision)
         {
-            self.hits = ShellHitMap::default();
+            self.invalidate_hits();
         }
         if boot_changed {
             // A reboot must not turn Enter on a stale preview into focus on a reused ID.
@@ -1469,6 +1500,10 @@ impl ClientShellState {
                             || left.workspace_id != right.workspace_id
                             || left.label != right.label
                             || left.zoomed != right.zoomed
+                            || (left.agent_status != right.agent_status
+                                && Some(right.workspace_id.as_str())
+                                    == snapshot.focused_workspace_id.as_deref()
+                                && render::tab_status_changes_width(left, right))
                     })
                 || render::tab_bar_status_width(current) != render::tab_bar_status_width(&snapshot)
         });
@@ -1683,7 +1718,7 @@ impl ClientShellState {
             // The next expected surface waits separately for its exact snapshot. Keeping the
             // current pair avoids treating this speculative successor as presentation evidence.
             self.pending_pane_surface = Some(surface);
-            self.hits = ShellHitMap::default();
+            self.invalidate_hits();
             return;
         }
         // A surface that skips one or more revisions supersedes any retained pair, but is still
@@ -1712,7 +1747,7 @@ impl ClientShellState {
         // A retained future surface is not presentable yet. Clear hit targets immediately; the
         // exact-pair compose guard prevents it from replacing the visible frame.
         if surface.projection_revision != snapshot.revision {
-            self.hits = ShellHitMap::default();
+            self.invalidate_hits();
         }
         self.acknowledge_active_surface_agents(&surface);
         let previous_popup = self.popup_terminal_id.clone();
@@ -1944,7 +1979,7 @@ impl ClientShellState {
     pub(crate) fn invalidate_pane_surface(&mut self) {
         self.pane_surface = None;
         self.pending_pane_surface = None;
-        self.hits = ShellHitMap::default();
+        self.invalidate_hits();
         self.host_mouse_pixels = None;
     }
 }
