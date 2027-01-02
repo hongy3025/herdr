@@ -861,7 +861,6 @@ fn spaces_rejected_inline_pane_returns_to_the_directory_after_rollback() {
     assert!(runtime.present(1, "a", &mut Vec::new()));
     let (remote, remote_wire) = runtime.add_remote();
     runtime.input(b"\x02w");
-    runtime.shell().spaces_expanded = true;
     runtime.jump_on(&remote, "b");
     let mut updated = runtime.shell().endpoints[1].snapshot.clone().unwrap();
     updated.revision += 1;

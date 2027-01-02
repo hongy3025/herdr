@@ -462,7 +462,6 @@ fn spaces_pane_grid_pairs_across_tabs_but_not_across_workspaces() {
         });
         state.set_snapshot(Box::new(projection));
         spaces_open(&mut state, width, 24, true);
-        spaces_tap(&mut state, (width - 1, 2));
         let expanded = presented_mobile(&mut state, width, 24);
         let card = |id: &str| {
             state
@@ -523,7 +522,7 @@ fn spaces_pane_grid_pairs_across_tabs_but_not_across_workspaces() {
 }
 
 #[test]
-fn spaces_panes_toggle_fits_tiny_chrome_and_still_collapses() {
+fn spaces_panes_open_by_default_and_keep_the_users_collapse() {
     for (width, closed, open) in [
         (10, "Panes", "Panes"),
         (16, "Panes ▸", "Panes ▾"),
@@ -532,21 +531,33 @@ fn spaces_panes_toggle_fits_tiny_chrome_and_still_collapses() {
         let mut state = spaces_fixture();
         spaces_open(&mut state, width, 20, true);
         let frame = presented_mobile(&mut state, width, 20);
-        assert!(mobile_row(&frame, 2).ends_with(closed));
-        spaces_tap(&mut state, (width - 1, 2));
-        let frame = presented_mobile(&mut state, width, 20);
         assert!(mobile_row(&frame, 2).ends_with(open));
-        assert!(frame_rows(&frame)
-            .iter()
-            .skip(3)
-            .any(|line| line.contains("T2")));
+        let shows_panes = |frame: &FrameData| {
+            frame_rows(frame)
+                .iter()
+                .skip(3)
+                .any(|line| line.contains("T2"))
+        };
+        assert!(
+            shows_panes(&frame),
+            "{width} columns: Panes starts expanded"
+        );
+
         spaces_tap(&mut state, (width - 1, 2));
         let frame = presented_mobile(&mut state, width, 20);
         assert!(mobile_row(&frame, 2).ends_with(closed));
-        assert!(!frame_rows(&frame)
-            .iter()
-            .skip(3)
-            .any(|line| line.contains("T2")));
+        assert!(!shows_panes(&frame));
+
+        state.handle_input_bytes(b"\x1b");
+        state.handle_input_bytes(b"\x02w");
+        let reopened = presented_mobile(&mut state, width, 20);
+        assert!(mobile_row(&reopened, 2).ends_with(closed));
+        assert!(!shows_panes(&reopened));
+
+        spaces_tap(&mut state, (width - 1, 2));
+        let reexpanded = presented_mobile(&mut state, width, 20);
+        assert!(mobile_row(&reexpanded, 2).ends_with(open));
+        assert!(shows_panes(&reexpanded));
     }
 }
 
@@ -555,11 +566,6 @@ fn spaces_reject_stale_inline_destinations() {
     for invalidation in [None, Some("method"), Some("restart"), Some("removed")] {
         let mut state = spaces_fixture();
         spaces_open(&mut state, 44, 20, true);
-        let frame = presented_mobile(&mut state, 44, 20);
-        assert!(!frame_rows(&frame).join("\n").contains("logs"));
-        assert!(spaces_tap(&mut state, spaces_label(&frame, "Panes", 2))
-            .actions
-            .is_empty());
         let frame = presented_mobile(&mut state, 44, 20);
         let at = spaces_label(&frame, "logs", 3);
         assert!(spaces_mouse(&mut state, 0, at).actions.is_empty());
@@ -613,9 +619,6 @@ fn spaces_inline_keeps_parent_anchor_and_offline_info() {
     state.set_endpoint_snapshot(&remote_id, Box::new(remote));
     state.set_endpoint_status(&remote_id, ClientEndpointStatus::Reconnecting);
     spaces_open(&mut state, 44, 36, true);
-    let collapsed = presented_mobile(&mut state, 44, 36);
-    assert!(!frame_rows(&collapsed).join("\n").contains("offline-log"));
-    spaces_tap(&mut state, spaces_label(&collapsed, "Panes", 2));
     let expanded = presented_mobile(&mut state, 44, 36);
     let at = spaces_label(&expanded, "offline-log", 3);
     assert!(mobile_row(&expanded, at.1 + 2).contains("@Build · p1"));
@@ -787,8 +790,6 @@ fn spaces_reflow_keeps_the_same_pane_and_falls_back_to_the_next_workspace() {
     }
     state.set_snapshot(Box::new(projected.clone()));
     spaces_open(&mut state, 23, 12, true);
-    let frame = presented_mobile(&mut state, 23, 12);
-    spaces_tap(&mut state, spaces_label(&frame, "Panes", 2));
     for _ in 0..3 {
         presented_mobile(&mut state, 23, 12);
         spaces_mouse(&mut state, 65, (5, 6));
@@ -807,8 +808,6 @@ fn spaces_reflow_keeps_the_same_pane_and_falls_back_to_the_next_workspace() {
 fn spaces_cached_directory_survives_loss_of_the_active_surface() {
     let mut state = spaces_fixture();
     spaces_open(&mut state, 44, 20, true);
-    let frame = presented_mobile(&mut state, 44, 20);
-    spaces_tap(&mut state, spaces_label(&frame, "Panes", 2));
     state.set_endpoint_status(&ClientEndpointId::Local, ClientEndpointStatus::Reconnecting);
     state.invalidate_pane_surface();
     let cached = presented_mobile(&mut state, 42, 18);
@@ -847,9 +846,9 @@ fn spaces_tiny_prioritizes_another_machines_workspace_over_empty_local() {
     empty.focused_pane_id = None;
     state.set_snapshot(Box::new(empty));
     spaces_open(&mut state, 16, 6, true);
-    for expanded in [false, true] {
+    for collapse in [false, true] {
         let frame = presented_mobile(&mut state, 16, 6);
-        if expanded {
+        if collapse {
             spaces_tap(&mut state, spaces_label(&frame, "Panes", 2));
         }
         let frame = presented_mobile(&mut state, 16, 6);
@@ -877,6 +876,8 @@ fn spaces_expansion_keeps_the_first_workspace_across_tiny_reflow() {
     }
     state.set_snapshot(Box::new(projection));
     spaces_open(&mut state, 44, 20, true);
+    let initial = presented_mobile(&mut state, 44, 20);
+    spaces_tap(&mut state, spaces_label(&initial, "Panes", 2));
     let closed = presented_mobile(&mut state, 44, 20);
     assert_eq!(spaces_label(&closed, "client-shell", 3).1, 4);
     spaces_tap(&mut state, spaces_label(&closed, "Panes", 2));
@@ -891,8 +892,6 @@ fn spaces_expansion_keeps_the_first_workspace_across_tiny_reflow() {
 fn spaces_tiny_cards_and_fixed_detail_back() {
     let mut state = spaces_fixture();
     spaces_open(&mut state, 16, 6, true);
-    let initial = presented_mobile(&mut state, 16, 6);
-    spaces_tap(&mut state, spaces_label(&initial, "Panes", 2));
     let expanded = presented_mobile(&mut state, 16, 6);
     let at = spaces_label(&expanded, "client-shell", 3);
     assert!(frame_rows(&expanded).join("\n").contains("@local"));
@@ -1908,7 +1907,9 @@ fn mobile_switcher_scroll_close_and_width_transition_clear_mobile_hits() {
     assert!(heading.ends_with("─▕"), "{heading}");
     click_mobile_button(&mut state, &header, "Spaces");
     let frame = state.compose(44, 10).unwrap();
-    assert!((2..frame.height).any(|row| mobile_row(&frame, row).contains("+ new workspace")));
+    let rows = frame_rows(&frame);
+    assert!(rows[3..].iter().any(|row| row.contains("client-shell")));
+    assert!(!rows[3..].iter().any(|row| row.contains("workspace-8")));
     click_mobile_button(&mut state, &header, "Spaces");
     assert_eq!(state.mode, ClientShellMode::Terminal);
     assert!(state.navigate_workspace_id.is_none());

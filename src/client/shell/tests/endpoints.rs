@@ -2831,11 +2831,12 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         .unwrap();
     assert!(rows[local_heading].ends_with('─'));
     assert!(rows[foreign_heading].ends_with('─'));
-    assert!(rows[local_heading + 1..foreign_heading]
+    let local_rows = &rows[local_heading + 1..foreign_heading];
+    assert!(local_rows.iter().any(|row| row.contains("client-shell")));
+    assert!(local_rows.iter().any(|row| row.contains("extra local")));
+    assert!(!local_rows
         .iter()
-        .any(|row| row.contains("client-shell")));
-    assert!(rows[foreign_heading - 3].contains("extra local"));
-    assert!(!rows[foreign_heading - 3].contains("remote-workspace"));
+        .any(|row| row.contains("remote-workspace")));
     let remote_workspace = state
         .hits
         .mobile_targets

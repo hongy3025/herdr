@@ -1150,7 +1150,7 @@ impl ClientShellState {
             tab_scroll: 0,
             mobile_menu: ClientMobileMenu::default(),
             mobile_navigation: Default::default(),
-            spaces_expanded: false,
+            spaces_expanded: true,
             spaces_pointer: Default::default(),
             spaces_visit: 0,
             spaces_focus: None,
